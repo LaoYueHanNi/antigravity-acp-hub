@@ -16,6 +16,7 @@ description: >-
 
 - `acp_dispatch_task`（推荐主入口，关联右侧「ACP 任务台」）：
   - 传入 `prompt`（及 `cwd` 或已有 `session_id`/`task_id`）→ **异步派发**后台 ACP 任务并立刻返回 `taskId` 与 `sessionId`，同时**自动在右侧打开或更新「ACP 任务台」**进行实时流式预览与交互式审批（默认 `approval_policy: "interactive"`）；
+  - 不传 `prompt` 时（推荐传入当前工作区 `cwd`）→ 打开或聚焦右侧「ACP 任务台」并按当前工作区作用域过滤任务；
   - 传入空参数 `{}`（或仅传 `task_id`/`session_id`）→ 直接打开或聚焦右侧「ACP 任务台」查看现有任务。
 - `acp_wait_task`：阻塞等待指定 `task_id` 进入终态（`completed`/`failed`/`cancelled`）并返回结构化汇报与涉及文件清单；默认 `timeout_seconds: 120`（上限 `150` 以避开宿主 MCP 传输超时），超时仍运行时会明确提示继续调用；可选 `return_on_approval: true` 在进入 `waiting_approval` 时提前返回提醒。
 - `acp_open_dashboard`：打开左侧栏「ACP Hub」配置面板并返回全部 Harness 状态快照（所有写配置操作仅对面板 UI 开放）。

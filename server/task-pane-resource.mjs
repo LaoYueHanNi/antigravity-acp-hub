@@ -160,6 +160,11 @@ const scopeSchema = z
   .optional()
   .describe("Task list scope filter: workspace (default; current workspace roots) or all.");
 
+const projectCwdSchema = z
+  .string()
+  .optional()
+  .describe("Optional explicit project cwd selected in the task pane filter.");
+
 const ROOTS_CACHE_TTL_MS = 8_000;
 
 function rootUriToPath(uri) {
@@ -225,6 +230,12 @@ function createScopeResolver(server) {
 
 export function registerTaskPaneApp(server, hub) {
   const scopeResolver = createScopeResolver(server);
+  const resolveEffectiveRoots = async (projectCwd = null, explicitCwd = null) => {
+    if (typeof projectCwd === "string" && projectCwd.trim()) {
+      return [projectCwd.trim()];
+    }
+    return scopeResolver.resolveWorkspaceRoots(explicitCwd);
+  };
   server.registerResource(
     "acp-hub-task-pane",
     TASK_PANE_RESOURCE_URI,
@@ -278,7 +289,9 @@ export function registerTaskPaneApp(server, hub) {
         cwd: z
           .string()
           .optional()
-          .describe("Absolute working directory path (required when starting a new session task)."),
+          .describe(
+            "Absolute working directory path (required when starting a new session task; also recommended when opening the pane so tasks are scoped to the current workspace).",
+          ),
         session_id: z
           .string()
           .optional()
@@ -409,12 +422,13 @@ export function registerTaskPaneApp(server, hub) {
       inputSchema: {
         task_id: z.string().optional().describe("Optional task ID to focus."),
         scope: scopeSchema,
+        project_cwd: projectCwdSchema,
       },
       _meta: APP_ONLY_META,
     },
     async (args = {}) => {
       try {
-        const workspaceRoots = await scopeResolver.resolveWorkspaceRoots();
+        const workspaceRoots = await resolveEffectiveRoots(args.project_cwd ?? null);
         const snapshot = hub.getWorkspaceSnapshot({
           activeTaskId: args.task_id ?? null,
           workspaceRoots,
@@ -445,12 +459,13 @@ export function registerTaskPaneApp(server, hub) {
           .optional()
           .describe("Last observed sequence number for task_id."),
         scope: scopeSchema,
+        project_cwd: projectCwdSchema,
       },
       _meta: APP_ONLY_META,
     },
     async (args = {}) => {
       try {
-        const workspaceRoots = await scopeResolver.resolveWorkspaceRoots();
+        const workspaceRoots = await resolveEffectiveRoots(args.project_cwd ?? null);
         const polled = hub.pollTask(args.task_id ?? null, {
           sinceSeq: args.since_seq ?? 0,
           workspaceRoots,
@@ -483,6 +498,7 @@ export function registerTaskPaneApp(server, hub) {
         approval_policy: approvalPolicySchema,
         mode: z.string().optional().describe("Optional mode override for this turn."),
         scope: scopeSchema,
+        project_cwd: projectCwdSchema,
       },
       _meta: APP_ONLY_META,
     },
@@ -494,7 +510,7 @@ export function registerTaskPaneApp(server, hub) {
           approvalPolicy: args.approval_policy,
           mode: args.mode,
         });
-        const workspaceRoots = await scopeResolver.resolveWorkspaceRoots();
+        const workspaceRoots = await resolveEffectiveRoots(args.project_cwd ?? null);
         const workspace = hub.getWorkspaceSnapshot({
           activeTaskId: res.taskId,
           workspaceRoots,
@@ -522,13 +538,14 @@ export function registerTaskPaneApp(server, hub) {
           .enum(["allow_once", "allow_edits_turn", "allow_all_turn", "reject"])
           .describe("Human decision for this pending tool permission request."),
         scope: scopeSchema,
+        project_cwd: projectCwdSchema,
       },
       _meta: APP_ONLY_META,
     },
     async (args) => {
       try {
         const res = hub.resolveApproval(args.approval_id, args.decision);
-        const workspaceRoots = await scopeResolver.resolveWorkspaceRoots();
+        const workspaceRoots = await resolveEffectiveRoots(args.project_cwd ?? null);
         const workspace = hub.getWorkspaceSnapshot({
           activeTaskId: res.taskId,
           workspaceRoots,
@@ -557,13 +574,14 @@ export function registerTaskPaneApp(server, hub) {
       inputSchema: {
         task_id: z.string().min(1).describe("Target task ID to cancel."),
         scope: scopeSchema,
+        project_cwd: projectCwdSchema,
       },
       _meta: APP_ONLY_META,
     },
     async (args) => {
       try {
         await hub.cancelTask(args.task_id);
-        const workspaceRoots = await scopeResolver.resolveWorkspaceRoots();
+        const workspaceRoots = await resolveEffectiveRoots(args.project_cwd ?? null);
         const workspace = hub.getWorkspaceSnapshot({
           activeTaskId: args.task_id,
           workspaceRoots,
@@ -587,13 +605,14 @@ export function registerTaskPaneApp(server, hub) {
       inputSchema: {
         task_id: z.string().min(1).describe("Target task ID whose session should be closed."),
         scope: scopeSchema,
+        project_cwd: projectCwdSchema,
       },
       _meta: APP_ONLY_META,
     },
     async (args) => {
       try {
         await hub.closeTaskSession(args.task_id);
-        const workspaceRoots = await scopeResolver.resolveWorkspaceRoots();
+        const workspaceRoots = await resolveEffectiveRoots(args.project_cwd ?? null);
         const workspace = hub.getWorkspaceSnapshot({
           activeTaskId: args.task_id,
           workspaceRoots,
@@ -617,12 +636,13 @@ export function registerTaskPaneApp(server, hub) {
       inputSchema: {
         task_id: z.string().min(1).describe("Target task ID to remove."),
         scope: scopeSchema,
+        project_cwd: projectCwdSchema,
       },
       _meta: APP_ONLY_META,
     },
     async (args) => {
       try {
-        const workspaceRoots = await scopeResolver.resolveWorkspaceRoots();
+        const workspaceRoots = await resolveEffectiveRoots(args.project_cwd ?? null);
         const res = hub.removeTask(args.task_id, {
           workspaceRoots,
           scope: args.scope ?? "workspace",
@@ -645,12 +665,13 @@ export function registerTaskPaneApp(server, hub) {
         "App-only tool to clear all finished/failed/cancelled tasks in the current task pane scope.",
       inputSchema: {
         scope: scopeSchema,
+        project_cwd: projectCwdSchema,
       },
       _meta: APP_ONLY_META,
     },
     async (args = {}) => {
       try {
-        const workspaceRoots = await scopeResolver.resolveWorkspaceRoots();
+        const workspaceRoots = await resolveEffectiveRoots(args.project_cwd ?? null);
         const res = hub.clearCompletedTasks({
           workspaceRoots,
           scope: args.scope ?? "workspace",

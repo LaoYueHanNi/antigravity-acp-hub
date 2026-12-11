@@ -1048,6 +1048,7 @@ describe("Async task delegation & interactive permission approvals", () => {
       assert.equal(wsA.allTaskCount, 2);
       assert.equal(wsA.totalTasks, 1);
       assert.equal(wsA.tasks[0].taskId, dA.taskId);
+      assert.equal(wsA.availableProjects.length, 2);
 
       // Subdirectory cwd inside projA also matches projA root
       const subA = join(projA, "nested");

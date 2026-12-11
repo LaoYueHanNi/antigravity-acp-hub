@@ -47,6 +47,7 @@ const state = {
   activeTask: null,
   lastSeq: 0,
   scope: "workspace", // workspace | all
+  selectedProjectCwd: null,
   filter: "all", // all | active
   openDrawer: null, // null | "plan" | "files"
   hostCaps: {},
@@ -675,6 +676,7 @@ function mountShell() {
   });
 
   rootEl.addEventListener("click", handleDelegatedClick);
+  rootEl.addEventListener("change", handleDelegatedChange);
   const scrollFadeTimers = new WeakMap();
   rootEl.addEventListener(
     "scroll",
@@ -751,6 +753,7 @@ function renderTopbar() {
   const tasks = getFilteredTasks();
   const totalCount = ws?.totalTasks ?? 0;
   const allCount = ws?.allTaskCount ?? totalCount;
+  const availableProjects = ws?.availableProjects ?? [];
   const hasWorkspaceRoots = (ws?.workspaceRoots?.length ?? 0) > 0;
   const hasFinishedTasks = (ws?.tasks ?? []).some(
     (t) => t.status !== "running" && t.status !== "waiting_approval",
@@ -763,17 +766,37 @@ function renderTopbar() {
       ? `<button type="button" class="pill-alert" data-action="jump-approval">${waitingCount} 项待审批</button>`
       : "";
 
-  const scopeBtnHtml = hasWorkspaceRoots
-    ? `<button type="button" class="btn btn-sm ${
-        state.scope === "workspace" ? "btn-active" : ""
-      }" data-action="toggle-scope" title="${escapeHtml(
-        ws.workspaceRoots.join(", "),
-      )}">${
-        state.scope === "workspace"
-          ? `当前项目${allCount > totalCount ? ` (${totalCount}/${allCount})` : ""}`
-          : `全部项目 (${allCount})`
-      }</button>`
-    : "";
+  let scopeControlHtml = "";
+  if (availableProjects.length > 0 || hasWorkspaceRoots) {
+    const selectedValue =
+      state.scope === "all"
+        ? "__all__"
+        : state.selectedProjectCwd
+          ? state.selectedProjectCwd
+          : hasWorkspaceRoots
+            ? "__workspace__"
+            : "__all__";
+    const options = [`<option value="__all__"${selectedValue === "__all__" ? " selected" : ""}>全部项目 (${allCount})</option>`];
+    if (hasWorkspaceRoots && !state.selectedProjectCwd) {
+      const rootLabel = ws.workspaceRoots[0].split(/[/\\]/).filter(Boolean).pop() || "当前项目";
+      options.push(
+        `<option value="__workspace__"${
+          selectedValue === "__workspace__" ? " selected" : ""
+        }>当前项目: ${escapeHtml(rootLabel)} (${totalCount})</option>`,
+      );
+    }
+    for (const proj of availableProjects) {
+      const isSelected = selectedValue === proj.cwd;
+      options.push(
+        `<option value="${escapeHtml(proj.cwd)}" title="${escapeHtml(proj.cwd)}"${
+          isSelected ? " selected" : ""
+        }>${escapeHtml(proj.name)} (${proj.count})</option>`,
+      );
+    }
+    scopeControlHtml = `<select class="btn btn-sm" data-action="select-project" title="按项目目录筛选任务">${options.join(
+      "",
+    )}</select>`;
+  }
 
   const clearBtnHtml = hasFinishedTasks
     ? `<button type="button" class="btn btn-sm" data-action="clear-completed" ${
@@ -815,7 +838,7 @@ function renderTopbar() {
       </div>
       <div class="topbar-actions">
         ${alertHtml}
-        ${scopeBtnHtml}
+        ${scopeControlHtml}
         <button type="button" class="btn btn-sm ${
           state.filter === "active" ? "btn-active" : ""
         }" data-action="toggle-filter">${state.filter === "active" ? "仅活跃" : "全部状态"}</button>
@@ -1591,11 +1614,18 @@ function extractErrorMessage(res, fallback) {
   return txt || fallback;
 }
 
+function buildScopeArgs() {
+  return {
+    scope: state.scope,
+    ...(state.selectedProjectCwd ? { project_cwd: state.selectedProjectCwd } : {}),
+  };
+}
+
 async function fetchFullWorkspace(taskId = state.activeTaskId, { focus = false } = {}) {
   try {
     const res = await callToolWithTimeout("acp_ui_get_workspace", {
       ...(taskId ? { task_id: taskId } : {}),
-      scope: state.scope,
+      ...buildScopeArgs(),
     });
     if (res?.isError) {
       showToast(extractErrorMessage(res, "加载任务台失败"));
@@ -1616,7 +1646,7 @@ async function pollOnce() {
     const res = await callToolWithTimeout("acp_ui_poll_task", {
       ...(state.activeTaskId ? { task_id: state.activeTaskId } : {}),
       since_seq: state.lastSeq,
-      scope: state.scope,
+      ...buildScopeArgs(),
     });
     if (!res?.isError && res?.structuredContent) {
       applyWorkspacePayload(res.structuredContent, { focusFromPayload: false });
@@ -1680,7 +1710,7 @@ function handleResolveApproval(approvalId, decision) {
       const res = await callToolWithTimeout("acp_ui_resolve_approval", {
         approval_id: approvalId,
         decision,
-        scope: state.scope,
+        ...buildScopeArgs(),
       });
       if (res?.isError) {
         showToast(extractErrorMessage(res, "审批操作失败"));
@@ -1717,7 +1747,7 @@ function handleSendFollowUp() {
         task_id: task.taskId,
         message: text,
         approval_policy: dom.policySelect.value,
-        scope: state.scope,
+        ...buildScopeArgs(),
       });
       if (res?.isError) {
         showToast(extractErrorMessage(res, "发送追问失败"));
@@ -1749,7 +1779,7 @@ function handleCancelTask(taskId) {
     try {
       const res = await callToolWithTimeout("acp_ui_cancel_task", {
         task_id: taskId,
-        scope: state.scope,
+        ...buildScopeArgs(),
       });
       if (res?.isError) {
         showToast(extractErrorMessage(res, "中断失败"));
@@ -1779,7 +1809,7 @@ function handleCloseSession(taskId) {
     try {
       const res = await callToolWithTimeout("acp_ui_close_task_session", {
         task_id: taskId,
-        scope: state.scope,
+        ...buildScopeArgs(),
       });
       if (res?.isError) {
         showToast(extractErrorMessage(res, "关闭会话失败"));
@@ -1809,7 +1839,7 @@ function handleRemoveTask(taskId) {
     try {
       const res = await callToolWithTimeout("acp_ui_remove_task", {
         task_id: taskId,
-        scope: state.scope,
+        ...buildScopeArgs(),
       });
       if (res?.isError) {
         showToast(extractErrorMessage(res, "移除任务失败"));
@@ -1837,7 +1867,7 @@ function handleClearCompletedTasks() {
   void enqueueAction(async () => {
     try {
       const res = await callToolWithTimeout("acp_ui_clear_completed_tasks", {
-        scope: state.scope,
+        ...buildScopeArgs(),
       });
       if (res?.isError) {
         showToast(extractErrorMessage(res, "清空任务失败"));
@@ -1899,6 +1929,27 @@ async function handleToggleContext() {
     state.pendingActions.delete("context");
     renderFooter();
   }
+}
+
+function handleDelegatedChange(event) {
+  const target = event.target instanceof Element ? event.target : null;
+  if (!target) return;
+  const projectSelect = target.closest('[data-action="select-project"]');
+  if (!projectSelect) return;
+  const val = projectSelect.value;
+  if (val === "__all__") {
+    state.scope = "all";
+    state.selectedProjectCwd = null;
+  } else if (val === "__workspace__") {
+    state.scope = "workspace";
+    state.selectedProjectCwd = null;
+  } else {
+    state.scope = "workspace";
+    state.selectedProjectCwd = val;
+  }
+  state.lastSeq = 0;
+  state.lastApprovalsSig = "";
+  void enqueueAction(() => fetchFullWorkspace(null, { focus: true }));
 }
 
 async function handleDelegatedClick(event) {
@@ -2016,6 +2067,7 @@ async function handleDelegatedClick(event) {
     void enqueueAction(() => fetchFullWorkspace(null, { focus: true }));
   } else if (action === "show-all-scope") {
     state.scope = "all";
+    state.selectedProjectCwd = null;
     state.lastSeq = 0;
     state.lastApprovalsSig = "";
     void enqueueAction(() => fetchFullWorkspace(null, { focus: true }));

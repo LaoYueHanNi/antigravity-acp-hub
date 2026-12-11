@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   classifyFileAction,
   extractDiffPreview,
@@ -127,6 +127,27 @@ function isTaskInWorkspaceRoots(task, normalizedRoots) {
     if (taskKey.startsWith(prefix)) return true;
   }
   return false;
+}
+
+function summarizeAvailableProjects(allOrderedTasks) {
+  const byKey = new Map();
+  for (const task of allOrderedTasks) {
+    const rawCwd = typeof task?.cwd === "string" ? task.cwd.trim() : "";
+    if (!rawCwd) continue;
+    const key = normalizePathKey(rawCwd);
+    if (!key) continue;
+    const existing = byKey.get(key);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      byKey.set(key, {
+        cwd: rawCwd,
+        name: basename(rawCwd) || rawCwd,
+        count: 1,
+      });
+    }
+  }
+  return Array.from(byKey.values());
 }
 
 export class TaskManager {
@@ -1121,6 +1142,7 @@ export class TaskManager {
       serverTime: Date.now(),
       scope: effectiveScope,
       workspaceRoots: normalizedRoots,
+      availableProjects: summarizeAvailableProjects(allOrderedTasks),
       allTaskCount: allOrderedTasks.length,
       totalTasks: orderedTasks.length,
       runningCount,
@@ -1163,6 +1185,7 @@ export class TaskManager {
       serverTime: Date.now(),
       scope: effectiveScope,
       workspaceRoots: normalizedRoots,
+      availableProjects: summarizeAvailableProjects(allOrderedTasks),
       allTaskCount: allOrderedTasks.length,
       totalTasks: orderedTasks.length,
       runningCount,
