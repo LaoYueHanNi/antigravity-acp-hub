@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   classifyFileAction,
   extractDiffPreview,
@@ -88,6 +88,47 @@ function selectApprovalOption(options = [], kindPreference = []) {
  * interactive approval queue, wait-notifier, and atomic JSON persistence
  * for ACP Hub tasks.
  */
+function normalizePathKey(rawPath) {
+  if (!rawPath || typeof rawPath !== "string") return "";
+  const trimmed = rawPath.trim();
+  if (!trimmed) return "";
+  try {
+    const abs = resolve(trimmed);
+    return process.platform === "win32" ? abs.toLowerCase() : abs;
+  } catch {
+    return trimmed;
+  }
+}
+
+function normalizeWorkspaceRoots(workspaceRoots) {
+  if (!Array.isArray(workspaceRoots)) return [];
+  const seen = new Set();
+  const result = [];
+  for (const raw of workspaceRoots) {
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    const abs = resolve(raw.trim());
+    const key = normalizePathKey(abs);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    result.push(abs);
+  }
+  return result;
+}
+
+function isTaskInWorkspaceRoots(task, normalizedRoots) {
+  if (!task?.cwd || normalizedRoots.length === 0) return false;
+  const taskKey = normalizePathKey(task.cwd);
+  if (!taskKey) return false;
+  for (const root of normalizedRoots) {
+    const rootKey = normalizePathKey(root);
+    if (!rootKey) continue;
+    if (taskKey === rootKey) return true;
+    const prefix = rootKey.endsWith(sep) ? rootKey : `${rootKey}${sep}`;
+    if (taskKey.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
 export class TaskManager {
   constructor({
     approvalTimeoutMs = DEFAULT_APPROVAL_TIMEOUT_MS,
@@ -978,17 +1019,89 @@ export class TaskManager {
     };
   }
 
-  getWorkspaceSnapshot({ activeTaskId = null, sessionId = null } = {}) {
-    const orderedTasks = [...this.taskOrder]
+  #selectScopedTasks(workspaceRoots = [], scope = "workspace") {
+    const allOrderedTasks = [...this.taskOrder]
       .reverse()
       .map((id) => this.tasks.get(id))
       .filter(Boolean);
+    const normalizedRoots = normalizeWorkspaceRoots(workspaceRoots);
+    const effectiveScope =
+      scope === "workspace" && normalizedRoots.length > 0 ? "workspace" : "all";
+    const orderedTasks =
+      effectiveScope === "workspace"
+        ? allOrderedTasks.filter((t) => isTaskInWorkspaceRoots(t, normalizedRoots))
+        : allOrderedTasks;
+    return {
+      allOrderedTasks,
+      orderedTasks,
+      normalizedRoots,
+      effectiveScope,
+    };
+  }
+
+  removeTask(taskId) {
+    const task = this.tasks.get(taskId);
+    if (!task) {
+      throw new Error(`Unknown ACP task "${taskId}".`);
+    }
+    if (task.status === "running" || task.status === "waiting_approval") {
+      throw new Error(`Cannot remove active ACP task "${taskId}". Cancel it first.`);
+    }
+    this.tasks.delete(taskId);
+    this.taskOrder = this.taskOrder.filter((id) => id !== taskId);
+    if (task.sessionId && this.sessionTaskIndex.get(task.sessionId) === taskId) {
+      this.sessionTaskIndex.delete(task.sessionId);
+    }
+    this.waiters.delete(taskId);
+    this.#schedulePersist();
+    return { removed: true, taskId };
+  }
+
+  clearCompletedTasks({ workspaceRoots = [], scope = "all" } = {}) {
+    const { orderedTasks } = this.#selectScopedTasks(workspaceRoots, scope);
+    let removedCount = 0;
+    for (const task of orderedTasks) {
+      if (task.status === "running" || task.status === "waiting_approval") continue;
+      this.tasks.delete(task.taskId);
+      this.taskOrder = this.taskOrder.filter((id) => id !== task.taskId);
+      if (task.sessionId && this.sessionTaskIndex.get(task.sessionId) === task.taskId) {
+        this.sessionTaskIndex.delete(task.sessionId);
+      }
+      this.waiters.delete(task.taskId);
+      removedCount += 1;
+    }
+    if (removedCount > 0) {
+      this.#schedulePersist();
+    }
+    return { removedCount };
+  }
+
+  getWorkspaceSnapshot({
+    activeTaskId = null,
+    sessionId = null,
+    workspaceRoots = [],
+    scope = "workspace",
+  } = {}) {
+    const { allOrderedTasks, orderedTasks, normalizedRoots, effectiveScope } =
+      this.#selectScopedTasks(workspaceRoots, scope);
 
     let active = null;
     if (activeTaskId) {
-      active = this.tasks.get(activeTaskId) ?? null;
+      const candidate = this.tasks.get(activeTaskId) ?? null;
+      if (
+        candidate &&
+        (effectiveScope === "all" || isTaskInWorkspaceRoots(candidate, normalizedRoots))
+      ) {
+        active = candidate;
+      }
     } else if (sessionId) {
-      active = this.findTaskBySession(sessionId);
+      const candidate = this.findTaskBySession(sessionId);
+      if (
+        candidate &&
+        (effectiveScope === "all" || isTaskInWorkspaceRoots(candidate, normalizedRoots))
+      ) {
+        active = candidate;
+      }
     }
     if (!active && orderedTasks.length > 0) {
       active =
@@ -1006,6 +1119,9 @@ export class TaskManager {
 
     return {
       serverTime: Date.now(),
+      scope: effectiveScope,
+      workspaceRoots: normalizedRoots,
+      allTaskCount: allOrderedTasks.length,
       totalTasks: orderedTasks.length,
       runningCount,
       waitingApprovalCount,
@@ -1015,13 +1131,18 @@ export class TaskManager {
     };
   }
 
-  pollTask(taskId = null, { sinceSeq = 0 } = {}) {
-    const orderedTasks = [...this.taskOrder]
-      .reverse()
-      .map((id) => this.tasks.get(id))
-      .filter(Boolean);
+  pollTask(taskId = null, { sinceSeq = 0, workspaceRoots = [], scope = "workspace" } = {}) {
+    const { allOrderedTasks, orderedTasks, normalizedRoots, effectiveScope } =
+      this.#selectScopedTasks(workspaceRoots, scope);
 
     let target = taskId ? this.tasks.get(taskId) ?? null : null;
+    if (
+      target &&
+      effectiveScope === "workspace" &&
+      !isTaskInWorkspaceRoots(target, normalizedRoots)
+    ) {
+      target = null;
+    }
     if (!target && orderedTasks.length > 0) {
       target =
         orderedTasks.find((t) => t.pendingApprovals.size > 0) ??
@@ -1040,6 +1161,9 @@ export class TaskManager {
 
     return {
       serverTime: Date.now(),
+      scope: effectiveScope,
+      workspaceRoots: normalizedRoots,
+      allTaskCount: allOrderedTasks.length,
       totalTasks: orderedTasks.length,
       runningCount,
       waitingApprovalCount,

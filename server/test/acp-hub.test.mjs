@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -507,6 +515,7 @@ describe("MCP Server end-to-end over stdio", () => {
         "acp_open_dashboard",
         "acp_prompt",
         "acp_ui_cancel_task",
+        "acp_ui_clear_completed_tasks",
         "acp_ui_close_task_session",
         "acp_ui_disconnect_harness",
         "acp_ui_follow_up_task",
@@ -514,6 +523,7 @@ describe("MCP Server end-to-end over stdio", () => {
         "acp_ui_get_workspace",
         "acp_ui_poll_task",
         "acp_ui_probe_harness",
+        "acp_ui_remove_task",
         "acp_ui_resolve_approval",
         "acp_ui_set_default_harness",
         "acp_ui_set_harness_enabled",
@@ -537,7 +547,7 @@ describe("MCP Server end-to-end over stdio", () => {
 
       // Verify all acp_ui_* tools are strictly app-only
       const appOnlyTools = toolsRes.tools.filter((t) => t.name.startsWith("acp_ui_"));
-      assert.equal(appOnlyTools.length, 11);
+      assert.equal(appOnlyTools.length, 13);
       for (const tool of appOnlyTools) {
         assert.deepEqual(
           tool._meta?.ui?.visibility,
@@ -716,7 +726,7 @@ describe("MCP Server end-to-end over stdio", () => {
     try {
       await client.connect(transport);
       const toolsRes = await client.listTools();
-      assert.equal(toolsRes.tools.length, 21);
+      assert.equal(toolsRes.tools.length, 23);
 
       const readRes = await client.readResource({ uri: "ui://acp-hub/dashboard.html" });
       assert.equal(readRes.contents[0].mimeType, "text/html;profile=mcp-app");
@@ -987,6 +997,84 @@ describe("Async task delegation & interactive permission approvals", () => {
       assert.equal(w2.task.restoredFromDisk, false);
     } finally {
       await hub2.dispose();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("filters workspace snapshot by workspaceRoots and supports removing/clearing finished tasks", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "acp-hub-scope-"));
+    const projA = join(tmpDir, "proj-a");
+    const projB = join(tmpDir, "proj-b");
+    mkdirSync(projA, { recursive: true });
+    mkdirSync(projB, { recursive: true });
+
+    const hub = new AcpHub({
+      inlineConfig: {
+        defaultHarness: "mock",
+        harnesses: {
+          mock: {
+            displayName: "Scope Mock",
+            command: "node",
+            args: [MOCK_AGENT],
+            env: { MOCK_AGENT_NAME: "scope-mock" },
+          },
+        },
+      },
+      tasksStorePath: join(tmpDir, "acp-tasks.json"),
+    });
+
+    try {
+      const dA = await hub.dispatchTask({
+        harness: "mock",
+        cwd: projA,
+        title: "Task A",
+        prompt: "ping:alpha",
+        approvalPolicy: "read_only",
+      });
+      await hub.waitTask(dA.taskId, { timeoutSeconds: 10 });
+
+      const dB = await hub.dispatchTask({
+        harness: "mock",
+        cwd: projB,
+        title: "Task B",
+        prompt: "ping:beta",
+        approvalPolicy: "read_only",
+      });
+      await hub.waitTask(dB.taskId, { timeoutSeconds: 10 });
+
+      // Workspace-scoped view isolates projA from projB
+      const wsA = hub.getWorkspaceSnapshot({ workspaceRoots: [projA], scope: "workspace" });
+      assert.equal(wsA.scope, "workspace");
+      assert.equal(wsA.allTaskCount, 2);
+      assert.equal(wsA.totalTasks, 1);
+      assert.equal(wsA.tasks[0].taskId, dA.taskId);
+
+      // Subdirectory cwd inside projA also matches projA root
+      const subA = join(projA, "nested");
+      mkdirSync(subA, { recursive: true });
+      const dSub = await hub.dispatchTask({
+        harness: "mock",
+        cwd: subA,
+        title: "Task Sub A",
+        prompt: "ping:sub",
+        approvalPolicy: "read_only",
+      });
+      await hub.waitTask(dSub.taskId, { timeoutSeconds: 10 });
+      const wsASub = hub.getWorkspaceSnapshot({ workspaceRoots: [projA], scope: "workspace" });
+      assert.equal(wsASub.totalTasks, 2);
+
+      // Clear finished tasks only inside projA
+      const cleared = hub.clearCompletedTasks({ workspaceRoots: [projA], scope: "workspace" });
+      assert.equal(cleared.removedCount, 2);
+      assert.equal(cleared.workspace.totalTasks, 0);
+      assert.equal(cleared.workspace.allTaskCount, 1);
+
+      // Remove remaining projB task explicitly
+      const removed = hub.removeTask(dB.taskId, { workspaceRoots: [projB], scope: "workspace" });
+      assert.equal(removed.removed, true);
+      assert.equal(removed.workspace.allTaskCount, 0);
+    } finally {
+      await hub.dispose();
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });

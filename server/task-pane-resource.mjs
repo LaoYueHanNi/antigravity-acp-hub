@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { APPROVAL_POLICIES } from "./permission-policy.mjs";
 import { TASK_PANE_HTML } from "./generated/task-pane-html.mjs";
@@ -154,7 +155,76 @@ function formatWaitResult(waitRes) {
   return lines.join("\n");
 }
 
+const scopeSchema = z
+  .enum(["workspace", "all"])
+  .optional()
+  .describe("Task list scope filter: workspace (default; current workspace roots) or all.");
+
+const ROOTS_CACHE_TTL_MS = 8_000;
+
+function rootUriToPath(uri) {
+  if (!uri || typeof uri !== "string") return null;
+  if (uri.startsWith("file://")) {
+    try {
+      return fileURLToPath(uri);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function createScopeResolver(server) {
+  let cachedRoots = null;
+  let cachedAt = 0;
+  let lastExplicitCwd = null;
+
+  return {
+    rememberExplicitCwd(cwd) {
+      if (typeof cwd === "string" && cwd.trim()) {
+        lastExplicitCwd = cwd.trim();
+      }
+    },
+    async resolveWorkspaceRoots(explicitCwd = null) {
+      if (typeof explicitCwd === "string" && explicitCwd.trim()) {
+        lastExplicitCwd = explicitCwd.trim();
+      }
+
+      const now = Date.now();
+      const supportsRoots = Boolean(server?.server?.getClientCapabilities?.()?.roots);
+      if (supportsRoots) {
+        if (cachedRoots && now - cachedAt < ROOTS_CACHE_TTL_MS) {
+          if (cachedRoots.length > 0) return cachedRoots;
+        } else {
+          try {
+            const res = await Promise.race([
+              server.server.listRoots(),
+              new Promise((_, reject) =>
+                setTimeout(() => reject(new Error("listRoots timeout")), 1200),
+              ),
+            ]);
+            const paths = (res?.roots ?? [])
+              .map((r) => rootUriToPath(r?.uri))
+              .filter(Boolean);
+            cachedRoots = paths;
+            cachedAt = Date.now();
+            if (paths.length > 0) return paths;
+          } catch {
+            // Fall through to explicit cwd fallback
+          }
+        }
+      }
+
+      if (typeof explicitCwd === "string" && explicitCwd.trim()) {
+        return [explicitCwd.trim()];
+      }
+      return lastExplicitCwd ? [lastExplicitCwd] : [];
+    },
+  };
+}
+
 export function registerTaskPaneApp(server, hub) {
+  const scopeResolver = createScopeResolver(server);
   server.registerResource(
     "acp-hub-task-pane",
     TASK_PANE_RESOURCE_URI,
@@ -243,9 +313,12 @@ export function registerTaskPaneApp(server, hub) {
     async (args = {}) => {
       try {
         if (!args.prompt || !args.prompt.trim()) {
+          const workspaceRoots = await scopeResolver.resolveWorkspaceRoots(args.cwd ?? null);
           const snapshot = hub.getWorkspaceSnapshot({
             activeTaskId: args.task_id ?? null,
             sessionId: args.session_id ?? null,
+            workspaceRoots,
+            scope: "workspace",
           });
           return {
             content: [{ type: "text", text: formatWorkspaceSummary(snapshot) }],
@@ -268,10 +341,16 @@ export function registerTaskPaneApp(server, hub) {
           timeoutSeconds: args.timeout_seconds,
           source: "model",
         });
+        const workspaceRoots = await scopeResolver.resolveWorkspaceRoots(dispatched.cwd);
+        const workspace = hub.getWorkspaceSnapshot({
+          activeTaskId: dispatched.taskId,
+          workspaceRoots,
+          scope: "workspace",
+        });
 
         return {
           content: [{ type: "text", text: formatDispatchedSummary(dispatched) }],
-          structuredContent: dispatched.workspace,
+          structuredContent: workspace,
         };
       } catch (err) {
         return uiToolError(hub, err, args.harness ?? null);
@@ -329,13 +408,17 @@ export function registerTaskPaneApp(server, hub) {
       description: "App-only tool to fetch the full task list and active task detail.",
       inputSchema: {
         task_id: z.string().optional().describe("Optional task ID to focus."),
+        scope: scopeSchema,
       },
       _meta: APP_ONLY_META,
     },
     async (args = {}) => {
       try {
+        const workspaceRoots = await scopeResolver.resolveWorkspaceRoots();
         const snapshot = hub.getWorkspaceSnapshot({
           activeTaskId: args.task_id ?? null,
+          workspaceRoots,
+          scope: args.scope ?? "workspace",
         });
         return {
           content: [{ type: "text", text: formatWorkspaceSummary(snapshot) }],
@@ -361,13 +444,17 @@ export function registerTaskPaneApp(server, hub) {
           .nonnegative()
           .optional()
           .describe("Last observed sequence number for task_id."),
+        scope: scopeSchema,
       },
       _meta: APP_ONLY_META,
     },
     async (args = {}) => {
       try {
+        const workspaceRoots = await scopeResolver.resolveWorkspaceRoots();
         const polled = hub.pollTask(args.task_id ?? null, {
           sinceSeq: args.since_seq ?? 0,
+          workspaceRoots,
+          scope: args.scope ?? "workspace",
         });
         return {
           content: [
@@ -395,6 +482,7 @@ export function registerTaskPaneApp(server, hub) {
         message: z.string().min(1).describe("Follow-up prompt text."),
         approval_policy: approvalPolicySchema,
         mode: z.string().optional().describe("Optional mode override for this turn."),
+        scope: scopeSchema,
       },
       _meta: APP_ONLY_META,
     },
@@ -406,9 +494,15 @@ export function registerTaskPaneApp(server, hub) {
           approvalPolicy: args.approval_policy,
           mode: args.mode,
         });
+        const workspaceRoots = await scopeResolver.resolveWorkspaceRoots();
+        const workspace = hub.getWorkspaceSnapshot({
+          activeTaskId: res.taskId,
+          workspaceRoots,
+          scope: args.scope ?? "workspace",
+        });
         return {
           content: [{ type: "text", text: formatDispatchedSummary(res) }],
-          structuredContent: res.workspace,
+          structuredContent: workspace,
         };
       } catch (err) {
         return uiToolError(hub, err);
@@ -427,12 +521,19 @@ export function registerTaskPaneApp(server, hub) {
         decision: z
           .enum(["allow_once", "allow_edits_turn", "allow_all_turn", "reject"])
           .describe("Human decision for this pending tool permission request."),
+        scope: scopeSchema,
       },
       _meta: APP_ONLY_META,
     },
     async (args) => {
       try {
         const res = hub.resolveApproval(args.approval_id, args.decision);
+        const workspaceRoots = await scopeResolver.resolveWorkspaceRoots();
+        const workspace = hub.getWorkspaceSnapshot({
+          activeTaskId: res.taskId,
+          workspaceRoots,
+          scope: args.scope ?? "workspace",
+        });
         return {
           content: [
             {
@@ -440,7 +541,7 @@ export function registerTaskPaneApp(server, hub) {
               text: `Approval ${args.approval_id} resolved with decision=${args.decision}.`,
             },
           ],
-          structuredContent: res.workspace,
+          structuredContent: workspace,
         };
       } catch (err) {
         return uiToolError(hub, err);
@@ -455,15 +556,22 @@ export function registerTaskPaneApp(server, hub) {
       description: "App-only tool to cancel a running ACP task turn from the right-hand pane.",
       inputSchema: {
         task_id: z.string().min(1).describe("Target task ID to cancel."),
+        scope: scopeSchema,
       },
       _meta: APP_ONLY_META,
     },
     async (args) => {
       try {
-        const res = await hub.cancelTask(args.task_id);
+        await hub.cancelTask(args.task_id);
+        const workspaceRoots = await scopeResolver.resolveWorkspaceRoots();
+        const workspace = hub.getWorkspaceSnapshot({
+          activeTaskId: args.task_id,
+          workspaceRoots,
+          scope: args.scope ?? "workspace",
+        });
         return {
           content: [{ type: "text", text: `Cancelled ACP task ${args.task_id}.` }],
-          structuredContent: res.workspace,
+          structuredContent: workspace,
         };
       } catch (err) {
         return uiToolError(hub, err);
@@ -478,14 +586,77 @@ export function registerTaskPaneApp(server, hub) {
       description: "App-only tool to close the ACP session backing a task from the right-hand pane.",
       inputSchema: {
         task_id: z.string().min(1).describe("Target task ID whose session should be closed."),
+        scope: scopeSchema,
       },
       _meta: APP_ONLY_META,
     },
     async (args) => {
       try {
-        const res = await hub.closeTaskSession(args.task_id);
+        await hub.closeTaskSession(args.task_id);
+        const workspaceRoots = await scopeResolver.resolveWorkspaceRoots();
+        const workspace = hub.getWorkspaceSnapshot({
+          activeTaskId: args.task_id,
+          workspaceRoots,
+          scope: args.scope ?? "workspace",
+        });
         return {
           content: [{ type: "text", text: `Closed session for ACP task ${args.task_id}.` }],
+          structuredContent: workspace,
+        };
+      } catch (err) {
+        return uiToolError(hub, err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "acp_ui_remove_task",
+    {
+      title: "Remove Finished ACP Task",
+      description: "App-only tool to remove a finished/cancelled/failed task from the right-hand pane.",
+      inputSchema: {
+        task_id: z.string().min(1).describe("Target task ID to remove."),
+        scope: scopeSchema,
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      try {
+        const workspaceRoots = await scopeResolver.resolveWorkspaceRoots();
+        const res = hub.removeTask(args.task_id, {
+          workspaceRoots,
+          scope: args.scope ?? "workspace",
+        });
+        return {
+          content: [{ type: "text", text: `Removed ACP task ${args.task_id}.` }],
+          structuredContent: res.workspace,
+        };
+      } catch (err) {
+        return uiToolError(hub, err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "acp_ui_clear_completed_tasks",
+    {
+      title: "Clear Completed ACP Tasks",
+      description:
+        "App-only tool to clear all finished/failed/cancelled tasks in the current task pane scope.",
+      inputSchema: {
+        scope: scopeSchema,
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args = {}) => {
+      try {
+        const workspaceRoots = await scopeResolver.resolveWorkspaceRoots();
+        const res = hub.clearCompletedTasks({
+          workspaceRoots,
+          scope: args.scope ?? "workspace",
+        });
+        return {
+          content: [{ type: "text", text: `Cleared ${res.removedCount} finished ACP tasks.` }],
           structuredContent: res.workspace,
         };
       } catch (err) {

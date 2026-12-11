@@ -46,6 +46,7 @@ const state = {
   activeTaskId: null,
   activeTask: null,
   lastSeq: 0,
+  scope: "workspace", // workspace | all
   filter: "all", // all | active
   openDrawer: null, // null | "plan" | "files"
   hostCaps: {},
@@ -749,6 +750,11 @@ function renderTopbar() {
   const ws = state.workspace;
   const tasks = getFilteredTasks();
   const totalCount = ws?.totalTasks ?? 0;
+  const allCount = ws?.allTaskCount ?? totalCount;
+  const hasWorkspaceRoots = (ws?.workspaceRoots?.length ?? 0) > 0;
+  const hasFinishedTasks = (ws?.tasks ?? []).some(
+    (t) => t.status !== "running" && t.status !== "waiting_approval",
+  );
   const runningCount = ws?.runningCount ?? 0;
   const waitingCount = ws?.waitingApprovalCount ?? 0;
 
@@ -756,6 +762,24 @@ function renderTopbar() {
     waitingCount > 0
       ? `<button type="button" class="pill-alert" data-action="jump-approval">${waitingCount} 项待审批</button>`
       : "";
+
+  const scopeBtnHtml = hasWorkspaceRoots
+    ? `<button type="button" class="btn btn-sm ${
+        state.scope === "workspace" ? "btn-active" : ""
+      }" data-action="toggle-scope" title="${escapeHtml(
+        ws.workspaceRoots.join(", "),
+      )}">${
+        state.scope === "workspace"
+          ? `当前项目${allCount > totalCount ? ` (${totalCount}/${allCount})` : ""}`
+          : `全部项目 (${allCount})`
+      }</button>`
+    : "";
+
+  const clearBtnHtml = hasFinishedTasks
+    ? `<button type="button" class="btn btn-sm" data-action="clear-completed" ${
+        state.pendingActions.has("clear-completed") ? "disabled" : ""
+      }>清空已完成</button>`
+    : "";
 
   const tabsHtml =
     tasks.length > 0
@@ -791,9 +815,11 @@ function renderTopbar() {
       </div>
       <div class="topbar-actions">
         ${alertHtml}
+        ${scopeBtnHtml}
         <button type="button" class="btn btn-sm ${
           state.filter === "active" ? "btn-active" : ""
-        }" data-action="toggle-filter">${state.filter === "active" ? "仅活跃" : "全部"}</button>
+        }" data-action="toggle-filter">${state.filter === "active" ? "仅活跃" : "全部状态"}</button>
+        ${clearBtnHtml}
         <button type="button" class="btn btn-sm" data-action="refresh" ${
           state.pendingActions.has("refresh") ? "disabled" : ""
         }>刷新</button>
@@ -835,6 +861,13 @@ function renderTaskHeader() {
             ? `<button type="button" class="btn btn-sm btn-danger" data-action="cancel-task" data-task-id="${escapeHtml(
                 task.taskId,
               )}" ${state.pendingActions.has(`cancel:${task.taskId}`) ? "disabled" : ""}>停止</button>`
+            : ""
+        }
+        ${
+          !isActive
+            ? `<button type="button" class="btn btn-sm" data-action="remove-task" data-task-id="${escapeHtml(
+                task.taskId,
+              )}" ${state.pendingActions.has(`remove:${task.taskId}`) ? "disabled" : ""}>移除</button>`
             : ""
         }
         ${
@@ -1344,13 +1377,25 @@ function renderTurnsIncremental() {
 
   if (!task) {
     state.renderedTaskId = null;
+    const ws = state.workspace;
+    const hiddenOtherCount =
+      state.scope === "workspace" && (ws?.workspaceRoots?.length ?? 0) > 0
+        ? Math.max(0, (ws?.allTaskCount ?? 0) - (ws?.totalTasks ?? 0))
+        : 0;
     scrollEl.innerHTML = `
       <div class="empty-state">
         <div class="empty-icon">ACP</div>
-        <div style="font-size:14px;font-weight:650;color:var(--text-primary);">暂无 ACP 任务记录</div>
+        <div style="font-size:14px;font-weight:650;color:var(--text-primary);">${
+          hiddenOtherCount > 0 ? "当前工作区暂无 ACP 任务" : "暂无 ACP 任务记录"
+        }</div>
         <div style="font-size:12px;line-height:1.6;">
           在主对话中对 Antigravity 说「把这个任务派给 Claude Code」，右侧任务台会自动弹出并实时展示执行计划、工具调用、涉及文件预览与权限审批。
         </div>
+        ${
+          hiddenOtherCount > 0
+            ? `<button type="button" class="btn btn-sm" data-action="show-all-scope">查看全部项目历史 (${hiddenOtherCount})</button>`
+            : ""
+        }
       </div>
     `;
     return;
@@ -1548,10 +1593,10 @@ function extractErrorMessage(res, fallback) {
 
 async function fetchFullWorkspace(taskId = state.activeTaskId, { focus = false } = {}) {
   try {
-    const res = await callToolWithTimeout(
-      "acp_ui_get_workspace",
-      taskId ? { task_id: taskId } : {},
-    );
+    const res = await callToolWithTimeout("acp_ui_get_workspace", {
+      ...(taskId ? { task_id: taskId } : {}),
+      scope: state.scope,
+    });
     if (res?.isError) {
       showToast(extractErrorMessage(res, "加载任务台失败"));
       return;
@@ -1571,6 +1616,7 @@ async function pollOnce() {
     const res = await callToolWithTimeout("acp_ui_poll_task", {
       ...(state.activeTaskId ? { task_id: state.activeTaskId } : {}),
       since_seq: state.lastSeq,
+      scope: state.scope,
     });
     if (!res?.isError && res?.structuredContent) {
       applyWorkspacePayload(res.structuredContent, { focusFromPayload: false });
@@ -1634,6 +1680,7 @@ function handleResolveApproval(approvalId, decision) {
       const res = await callToolWithTimeout("acp_ui_resolve_approval", {
         approval_id: approvalId,
         decision,
+        scope: state.scope,
       });
       if (res?.isError) {
         showToast(extractErrorMessage(res, "审批操作失败"));
@@ -1670,6 +1717,7 @@ function handleSendFollowUp() {
         task_id: task.taskId,
         message: text,
         approval_policy: dom.policySelect.value,
+        scope: state.scope,
       });
       if (res?.isError) {
         showToast(extractErrorMessage(res, "发送追问失败"));
@@ -1699,7 +1747,10 @@ function handleCancelTask(taskId) {
 
   void enqueueAction(async () => {
     try {
-      const res = await callToolWithTimeout("acp_ui_cancel_task", { task_id: taskId });
+      const res = await callToolWithTimeout("acp_ui_cancel_task", {
+        task_id: taskId,
+        scope: state.scope,
+      });
       if (res?.isError) {
         showToast(extractErrorMessage(res, "中断失败"));
       } else {
@@ -1726,7 +1777,10 @@ function handleCloseSession(taskId) {
 
   void enqueueAction(async () => {
     try {
-      const res = await callToolWithTimeout("acp_ui_close_task_session", { task_id: taskId });
+      const res = await callToolWithTimeout("acp_ui_close_task_session", {
+        task_id: taskId,
+        scope: state.scope,
+      });
       if (res?.isError) {
         showToast(extractErrorMessage(res, "关闭会话失败"));
       } else {
@@ -1741,6 +1795,64 @@ function handleCloseSession(taskId) {
       state.pendingActions.delete(key);
       renderTaskHeader();
       renderFooter();
+    }
+  });
+}
+
+function handleRemoveTask(taskId) {
+  const key = `remove:${taskId}`;
+  if (state.pendingActions.has(key)) return;
+  state.pendingActions.add(key);
+  renderTaskHeader();
+
+  void enqueueAction(async () => {
+    try {
+      const res = await callToolWithTimeout("acp_ui_remove_task", {
+        task_id: taskId,
+        scope: state.scope,
+      });
+      if (res?.isError) {
+        showToast(extractErrorMessage(res, "移除任务失败"));
+      } else {
+        showToast("已移除任务记录");
+        state.lastSeq = 0;
+        if (res?.structuredContent) {
+          applyWorkspacePayload(res.structuredContent, { focusFromPayload: true });
+        }
+      }
+    } catch (err) {
+      showToast(`移除失败：${err.message}`);
+    } finally {
+      state.pendingActions.delete(key);
+      renderTaskHeader();
+    }
+  });
+}
+
+function handleClearCompletedTasks() {
+  if (state.pendingActions.has("clear-completed")) return;
+  state.pendingActions.add("clear-completed");
+  renderTopbar();
+
+  void enqueueAction(async () => {
+    try {
+      const res = await callToolWithTimeout("acp_ui_clear_completed_tasks", {
+        scope: state.scope,
+      });
+      if (res?.isError) {
+        showToast(extractErrorMessage(res, "清空任务失败"));
+      } else {
+        showToast("已清空已结束任务");
+        state.lastSeq = 0;
+        if (res?.structuredContent) {
+          applyWorkspacePayload(res.structuredContent, { focusFromPayload: true });
+        }
+      }
+    } catch (err) {
+      showToast(`清空失败：${err.message}`);
+    } finally {
+      state.pendingActions.delete("clear-completed");
+      renderTopbar();
     }
   });
 }
@@ -1897,9 +2009,24 @@ async function handleDelegatedClick(event) {
       state.pendingActions.delete("refresh");
       renderTopbar();
     });
+  } else if (action === "toggle-scope") {
+    state.scope = state.scope === "workspace" ? "all" : "workspace";
+    state.lastSeq = 0;
+    state.lastApprovalsSig = "";
+    void enqueueAction(() => fetchFullWorkspace(null, { focus: true }));
+  } else if (action === "show-all-scope") {
+    state.scope = "all";
+    state.lastSeq = 0;
+    state.lastApprovalsSig = "";
+    void enqueueAction(() => fetchFullWorkspace(null, { focus: true }));
+  } else if (action === "clear-completed") {
+    handleClearCompletedTasks();
   } else if (action === "toggle-filter") {
     state.filter = state.filter === "all" ? "active" : "all";
     renderTopbar();
+  } else if (action === "remove-task") {
+    const tid = actionBtn.getAttribute("data-task-id");
+    if (tid) handleRemoveTask(tid);
   } else if (action === "jump-approval") {
     const pendingTask = (state.workspace?.tasks ?? []).find(
       (t) => t.pendingApprovalCount > 0,

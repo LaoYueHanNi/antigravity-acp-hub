@@ -1261,12 +1261,38 @@ export class AcpHub {
     };
   }
 
-  getWorkspaceSnapshot({ activeTaskId = null, sessionId = null } = {}) {
-    return this.taskManager.getWorkspaceSnapshot({ activeTaskId, sessionId });
+  getWorkspaceSnapshot({
+    activeTaskId = null,
+    sessionId = null,
+    workspaceRoots = [],
+    scope = "workspace",
+  } = {}) {
+    return this.taskManager.getWorkspaceSnapshot({
+      activeTaskId,
+      sessionId,
+      workspaceRoots,
+      scope,
+    });
   }
 
-  pollTask(taskId = null, { sinceSeq = 0 } = {}) {
-    return this.taskManager.pollTask(taskId, { sinceSeq });
+  pollTask(taskId = null, { sinceSeq = 0, workspaceRoots = [], scope = "workspace" } = {}) {
+    return this.taskManager.pollTask(taskId, { sinceSeq, workspaceRoots, scope });
+  }
+
+  removeTask(taskId, { workspaceRoots = [], scope = "workspace" } = {}) {
+    const res = this.taskManager.removeTask(taskId);
+    return {
+      ...res,
+      workspace: this.getWorkspaceSnapshot({ workspaceRoots, scope }),
+    };
+  }
+
+  clearCompletedTasks({ workspaceRoots = [], scope = "workspace" } = {}) {
+    const res = this.taskManager.clearCompletedTasks({ workspaceRoots, scope });
+    return {
+      ...res,
+      workspace: this.getWorkspaceSnapshot({ workspaceRoots, scope }),
+    };
   }
 
   async cancel(sessionId) {
