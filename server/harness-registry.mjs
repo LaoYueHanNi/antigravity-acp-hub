@@ -107,6 +107,18 @@ export const BUILTIN_HARNESS_PRESETS = Object.freeze({
     timeoutSeconds: 300,
     env: {},
   },
+  cursor: {
+    displayName: "Cursor Agent",
+    description: "Cursor Agent CLI native ACP mode (cursor-agent acp).",
+    enabled: true,
+    resolvers: [{ type: "command", command: "cursor-agent", args: ["acp"] }],
+    installHint: "Install Cursor Agent CLI (cursor-agent) from https://cursor.com/cli",
+    defaultApprovalPolicy: "read_only",
+    allowNpxFallback: false,
+    clientCapabilities: { fs: false, terminal: false },
+    timeoutSeconds: 300,
+    env: {},
+  },
 });
 
 function isFileExisting(filePath) {

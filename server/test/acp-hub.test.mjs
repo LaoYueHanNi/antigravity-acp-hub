@@ -114,6 +114,11 @@ describe("HarnessRegistry", () => {
       const registry = new HarnessRegistry({ configPath: cfgPath });
       assert.equal(registry.defaultHarness, "custom-a");
       assert.equal(registry.get("goose").enabled, false);
+      assert.equal(registry.get("cursor").isBuiltin, true);
+      assert.deepEqual(registry.get("cursor").resolvers, [
+        { type: "command", command: "cursor-agent", args: ["acp"] },
+      ]);
+      assert.equal(registry.get("cursor").defaultApprovalPolicy, "read_only");
       assert.equal(registry.get("custom-a").clientCapabilities.fs, true);
       assert.equal(registry.get("custom-a").clientCapabilities.terminal, false);
 

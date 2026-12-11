@@ -110,7 +110,7 @@ antigravity-acp-hub/
 
 ## 内置 Harness 预设与安装提示
 
-插件开箱内置以下 5 个预设（自动检测本机 PATH；未安装时会在左侧面板与 `acp_list_harnesses` 中给出安装提示）：
+插件开箱内置以下 6 个预设（自动检测本机 PATH；未安装时会在左侧面板与 `acp_list_harnesses` 中给出安装提示）：
 
 | Harness ID | 目标 Agent | 默认自动发现命令 / 适配器 | 安装参考 |
 | :--- | :--- | :--- | :--- |
@@ -119,6 +119,7 @@ antigravity-acp-hub/
 | `gemini` | Gemini CLI | `gemini --acp` | `npm i -g @google/gemini-cli` |
 | `opencode` | OpenCode | `opencode acp` | https://opencode.ai |
 | `goose` | Goose | `goose acp` | https://block.github.io/goose |
+| `cursor` | Cursor Agent | `cursor-agent acp` | https://cursor.com/cli |
 
 ## 用户级自定义配置（可选）
 

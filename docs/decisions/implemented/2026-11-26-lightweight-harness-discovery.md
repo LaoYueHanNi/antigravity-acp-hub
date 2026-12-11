@@ -12,7 +12,7 @@ Status: implemented
 
 在 `server/harness-registry.mjs` 中实现厂商中立的预设注册表与多级自动发现机制：
 
-- 内置 `claude`、`codex`、`gemini`、`opencode`、`goose` 五个预设，不硬编码任何单机绝对路径。
+- 内置 `claude`、`codex`、`gemini`、`opencode`、`goose`、`cursor` 六个预设，不硬编码任何单机绝对路径。
 - 启动解析顺序为：用户配置显式 `command`/`args` → 本机 PATH 命令或可选本地 `server/node_modules` 包 → 仅当用户显式设置 `allowNpxFallback: true` 时回退到 `npx -y`。
 - 支持 `~/.gemini/config/acp-harnesses.json`（可通过环境变量 `ACP_HUB_CONFIG` 覆盖）按 `harnessId` 深度合并并按文件 mtime 热重载，允许用户覆盖预设参数、禁用预设或新增任意自定义 ACP Agent。
 - 针对 Windows 平台的 npm 全局 `.cmd` shim，优先提取真实 JS 入口并直接以 `node` 拉起，避免 `cmd.exe` 包装带来的参数转义与残留进程问题。

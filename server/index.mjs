@@ -99,7 +99,7 @@ server.registerTool(
       harness: z
         .string()
         .optional()
-        .describe("Optional harness ID to inspect (e.g. claude, codex, gemini, opencode, goose)."),
+        .describe("Optional harness ID to inspect (e.g. claude, codex, gemini, opencode, goose, cursor)."),
       probe: z
         .boolean()
         .optional()
@@ -133,7 +133,7 @@ server.registerTool(
       harness: z
         .string()
         .describe(
-          "Target ACP harness ID (e.g. claude, codex, gemini, opencode, goose, or a custom ID from acp-harnesses.json). Use acp_list_harnesses to see installed harnesses.",
+          "Target ACP harness ID (e.g. claude, codex, gemini, opencode, goose, cursor, or a custom ID from acp-harnesses.json). Use acp_list_harnesses to see installed harnesses.",
         ),
       cwd: z.string().describe("Absolute path to the working directory for the session."),
       mode: z
