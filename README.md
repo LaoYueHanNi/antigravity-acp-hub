@@ -36,31 +36,32 @@ node scripts/install-plugin.mjs
   - 一览所有内置预设与自定义 Harness 的本机安装状态、连接状态与协商能力。
   - 支持直接启用/禁用 Harness、切换默认调度目标、一键执行 ACP `initialize` 协议握手探测。
 - **右侧扩展栏「ACP 任务台」**（`ui://acp-hub/task-pane.html`）：
-  - **异步派发与流式预览**：支持后台异步启动任务并自动唤起右侧任务台，实时流式呈现外部 Agent 的思考过程、工具调用记录与 Markdown 回复。
+  - **异步派发与交错时间线预览**：支持后台异步启动任务并自动唤起右侧任务台，按真实执行顺序交错呈现思考过程、过程播报、批次折叠工具调用与末尾主回复卡片；默认单轮超时 30 分钟，主会话回报自动去噪仅保留模型最终结论与聚合工具计数。
   - **吸顶任务计划与文件直达预览**：顶部固定汇总任务计划（Plan）与涉及文件列表，点击文件可直接调用 Antigravity 侧栏源码预览。
-  - **人机交互式审批（Human-in-the-Loop）**：使用 `interactive` 权限策略时，只读操作静默放行，写文件/执行命令等敏感动作自动挂起并置顶弹出审批卡片（支持「允许本次 / 本轮放行编辑 / 本轮全部放行 / 拒绝」与倒计时自动 Fail-Closed）。
+  - **人机交互审批与守候子代理分级代审**：使用 `interactive` 权限策略时，只读操作静默放行，写文件/执行命令等敏感动作自动挂起并置顶弹出审批卡片（支持「允许本次 / 本轮放行编辑 / 本轮全部放行 / 拒绝」与倒计时自动 Fail-Closed）；无人值守时，单个守候子代理可通过 `acp_wait_task(task_ids)` 1:N 多路复用监听并调用 `acp_resolve_approval` 按安全红线代审（禁止模型升级 `allow_all_turn`），且全量留痕于面板「Agent 代理审批」审计栏。
   - **多轮直接追问与一键回传**：用户可在右侧面板直接对任一外部 Agent 连续追问、取消或结束会话，并一键「回报给主对话」或「附为下条上下文」。
   - **本地任务历史持久化与跨重启续聊**：任务状态原子持久化至 `~/.gemini/config/acp-tasks.json`，宿主重启后自动恢复历史轨迹，并在继续派发/追问时自动通过 ACP `loadSession` 断点续聊。
 
 ### 2. 轻量中立的多后端 ACP 桥接核心
 
 - **零依赖开箱分发**：发布产物 `dist/mcp-server.mjs` 已打包核心协议依赖（`@agentclientprotocol/sdk`、`@modelcontextprotocol/sdk`、`zod`）与双面板静态资源，`mcp_config.json` 使用 `${PLUGIN_ROOT}` 定位，在只读插件目录下直接运行。
-- **厂商中立、不捆绑重量级适配器**：内置 5 个主流 Harness 预设并通过 PATH 自动发现本机已安装的适配器/CLI（内置 60s 缓存与启动后台预热），不捆绑数百 MB 的厂商私有 SDK。
+- **厂商中立、不捆绑重量级适配器**：内置 6 个主流 Harness 预设（Claude Code、Codex CLI、Gemini CLI、OpenCode、Goose、Cursor Agent）并通过 PATH 自动发现本机已安装的适配器/CLI（内置 60s 缓存与启动后台预热），不捆绑数百 MB 的厂商私有 SDK。
 - **多后端常驻连接池与复合路由**：不同 Harness 各自维护惰性常驻进程，统一使用 `<harness>:<nativeSessionId>` 复合会话 ID 自动路由；同会话串行锁防并发串线，跨会话/跨 Harness 完全并行。
-- **跨 Harness 一致的 Fail-Closed 权限控制**：优先依据 ACP 标准 `toolCall.kind` 判定，支持每次调用动态指定 `read_only`（默认）、`interactive`、`accept_edits`、`allow_all`、`reject_all`；全部 11 个面板控制工具严格限定 `visibility: ["app"]`，防止模型绕过人工审批。
+- **跨 Harness 一致的 Fail-Closed 权限控制**：优先依据 ACP 标准 `toolCall.kind` 判定，支持每次调用动态指定 `read_only`（默认）、`interactive`、`accept_edits`、`allow_all`、`reject_all`；全部 13 个面板控制工具严格限定 `visibility: ["app"]`，模型侧仅开放受限的 `acp_resolve_approval`（禁止 `allow_all_turn`）。
 - **可选 Client 端 `fs` / `terminal` 代理**：默认对自带工具链的预设关闭；可为极简自定义 ACP Agent 按需开启，严格受工作区路径白名单与 `approval_policy` 双重约束。
 
 ---
 
 ## MCP 工具概览
 
-服务端共提供 **10 个主模型可见工具**（及 11 个仅面板可见的 `acp_ui_*` App-Only 内部控制工具）：
+服务端共提供 **11 个主模型可见工具**（及 13 个仅面板可见的 `acp_ui_*` App-Only 内部控制工具）：
 
 | 工具名 | 作用 |
 | :--- | :--- |
 | `acp_open_dashboard` | 打开左侧全局页「ACP Hub」管理面板 |
 | `acp_dispatch_task` | 异步派发外部 Harness 任务并唤起右侧「ACP 任务台」（支持复用已有任务跨重启续聊） |
-| `acp_wait_task` | 分段阻塞等待异步任务完成或挂起等待审批（默认 120s，上限 150s） |
+| `acp_wait_task` | 分段阻塞等待单个 `task_id` 或 1:N 多路复用监听多个 `task_ids`（默认 `return_on_approval: true`，上限 150s） |
+| `acp_resolve_approval` | 供守候子代理在授权红线内执行受限审批（`allow_once` / `allow_edits_turn` / `reject`）并记录审计留痕 |
 | `acp_list_harnesses` | 列出所有已配置 Harness、安装状态、连接状态与能力协商结果 |
 | `acp_new_session` | 在指定 Harness 中创建新的有状态 ACP 会话 |
 | `acp_prompt` | 在已有会话中同步发送一轮消息并返回结构化结果 |

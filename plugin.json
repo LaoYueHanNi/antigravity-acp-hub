@@ -3,7 +3,12 @@
   "name": "acp-hub",
   "displayName": "ACP Hub for Antigravity",
   "version": "2.1.0",
-  "description": "为 Antigravity 提供基于标准 Agent Client Protocol (ACP) 的通用多后端调度中心，配备左侧「ACP Hub」全局管理面板与右侧「ACP 任务台」，支持异步派发、流式预览、人机交互审批、跨重启任务续聊，统一协调 Claude Code、Codex CLI、Gemini CLI、OpenCode、Goose 等编程 Harness。",
+  "description": "为 Antigravity 提供基于标准 Agent Client Protocol (ACP) 的通用多后端调度中心，配备左侧「ACP Hub」全局管理面板与右侧「ACP 任务台」，支持异步派发、交错时间线流式预览、主会话回报去噪、人机与守候子代理分级审批、1:N 多路复用监控及跨重启任务续聊，统一协调 Claude Code、Codex CLI、Gemini CLI、OpenCode、Goose、Cursor 等编程 Harness。",
+  "author": {
+    "name": "LaoYueHanNi"
+  },
+  "repository": "https://github.com/LaoYueHanNi/antigravity-acp-hub",
+  "homepage": "https://github.com/LaoYueHanNi/antigravity-acp-hub#readme",
   "logo": "assets/logo.svg",
   "license": "MIT",
   "keywords": [
@@ -14,7 +19,8 @@
     "codex",
     "gemini-cli",
     "opencode",
-    "goose"
+    "goose",
+    "cursor"
   ],
   "suggestedPrompts": [
     "先检查当前可用的 ACP Harness，并用只读模式分析本仓库架构",
