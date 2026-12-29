@@ -47,7 +47,7 @@ export const BUILTIN_HARNESS_PRESETS = Object.freeze({
     defaultApprovalPolicy: "read_only",
     allowNpxFallback: false,
     clientCapabilities: { fs: false, terminal: false },
-    timeoutSeconds: 300,
+    timeoutSeconds: 1800,
     env: {},
   },
   codex: {
@@ -68,7 +68,7 @@ export const BUILTIN_HARNESS_PRESETS = Object.freeze({
     defaultApprovalPolicy: "read_only",
     allowNpxFallback: false,
     clientCapabilities: { fs: false, terminal: false },
-    timeoutSeconds: 300,
+    timeoutSeconds: 1800,
     env: {},
   },
   gemini: {
@@ -80,7 +80,7 @@ export const BUILTIN_HARNESS_PRESETS = Object.freeze({
     defaultApprovalPolicy: "read_only",
     allowNpxFallback: false,
     clientCapabilities: { fs: false, terminal: false },
-    timeoutSeconds: 300,
+    timeoutSeconds: 1800,
     env: {},
   },
   opencode: {
@@ -92,7 +92,7 @@ export const BUILTIN_HARNESS_PRESETS = Object.freeze({
     defaultApprovalPolicy: "read_only",
     allowNpxFallback: false,
     clientCapabilities: { fs: false, terminal: false },
-    timeoutSeconds: 300,
+    timeoutSeconds: 1800,
     env: {},
   },
   goose: {
@@ -104,7 +104,7 @@ export const BUILTIN_HARNESS_PRESETS = Object.freeze({
     defaultApprovalPolicy: "read_only",
     allowNpxFallback: false,
     clientCapabilities: { fs: false, terminal: false },
-    timeoutSeconds: 300,
+    timeoutSeconds: 1800,
     env: {},
   },
   cursor: {
@@ -116,7 +116,7 @@ export const BUILTIN_HARNESS_PRESETS = Object.freeze({
     defaultApprovalPolicy: "read_only",
     allowNpxFallback: false,
     clientCapabilities: { fs: false, terminal: false },
-    timeoutSeconds: 300,
+    timeoutSeconds: 1800,
     env: {},
   },
 });
@@ -290,7 +290,7 @@ function mergeHarnessEntry(id, preset, userOverride = {}) {
         defaultApprovalPolicy: "read_only",
         allowNpxFallback: false,
         clientCapabilities: { ...DEFAULT_CLIENT_CAPABILITIES },
-        timeoutSeconds: 300,
+        timeoutSeconds: 1800,
         env: {},
       };
 

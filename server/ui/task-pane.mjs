@@ -383,6 +383,26 @@ function renderPreviewBlock(preview, fallbackSummary = "") {
   return `<pre class="preview-pre">${escapeHtml(preview.content ?? fallbackSummary)}</pre>`;
 }
 
+function extractTurnFinalText(turn) {
+  if (!turn) return "";
+  const segs = Array.isArray(turn.segments) ? turn.segments : [];
+  if (segs.length > 0) {
+    let lastTextIdx = -1;
+    let lastToolIdx = -1;
+    for (let i = 0; i < segs.length; i += 1) {
+      if (segs[i].type === "text" && (segs[i].text ?? "").trim()) {
+        lastTextIdx = i;
+      } else if (segs[i].type === "tools" && segs[i].toolCallIds?.length > 0) {
+        lastToolIdx = i;
+      }
+    }
+    if (lastTextIdx >= 0 && lastTextIdx > lastToolIdx) {
+      return segs[lastTextIdx].text;
+    }
+  }
+  return turn.text ?? "";
+}
+
 function buildHandoffText(task) {
   const lastTurn = task.turns[task.turns.length - 1] ?? null;
   const lines = [
@@ -398,8 +418,9 @@ function buildHandoffText(task) {
       ...task.files.slice(0, 20).map((f) => `  - [${f.actions.join("/")}] \`${f.displayPath}\``),
     );
   }
-  if (lastTurn?.text) {
-    lines.push("", "### 任务结论", "", lastTurn.text);
+  const finalText = extractTurnFinalText(lastTurn);
+  if (finalText) {
+    lines.push("", "### 任务结论", "", finalText);
   } else if (task.error) {
     lines.push("", `### 错误信息`, "", task.error);
   }
@@ -475,15 +496,59 @@ function advanceStreamCursor(fullText, currentLen, isDone) {
   return Math.min(total, next);
 }
 
+function getEffectiveSegments(turn) {
+  if (Array.isArray(turn?.segments) && turn.segments.length > 0) {
+    return turn.segments;
+  }
+  const fallback = [];
+  if (turn?.thought && turn.thought.trim()) {
+    fallback.push({ id: "legacy_thought", type: "thought", text: turn.thought });
+  }
+  if (Array.isArray(turn?.toolCalls) && turn.toolCalls.length > 0) {
+    fallback.push({
+      id: "legacy_tools",
+      type: "tools",
+      toolCallIds: turn.toolCalls.map((tc) => tc.toolCallId),
+    });
+  }
+  if (turn?.text && turn.text.trim()) {
+    fallback.push({ id: "legacy_text", type: "text", text: turn.text });
+  }
+  return fallback;
+}
+
+function getTurnStreamTotals(turn) {
+  const segs = getEffectiveSegments(turn);
+  let textTotal = 0;
+  let thoughtTotal = 0;
+  for (const seg of segs) {
+    if (seg.type === "text") textTotal += (seg.text ?? "").length;
+    else if (seg.type === "thought") thoughtTotal += (seg.text ?? "").length;
+  }
+  return { textTotal, thoughtTotal };
+}
+
+function getTurnStreamConcat(turn) {
+  const segs = getEffectiveSegments(turn);
+  let text = "";
+  let thought = "";
+  for (const seg of segs) {
+    if (seg.type === "text") text += seg.text ?? "";
+    else if (seg.type === "thought") thought += seg.text ?? "";
+  }
+  return { text, thought };
+}
+
 function getOrInitTurnStream(taskId, turn) {
   const key = `${taskId}:${turn.turnIndex}`;
   const isTurnActive = turn.status === "running" || turn.status === "waiting_approval";
+  const { textTotal, thoughtTotal } = getTurnStreamTotals(turn);
   let st = state.turnStreams.get(key);
   if (!st) {
     // Historical already-completed turns render instantly without replaying typewriter animation.
     st = {
-      textShownLen: isTurnActive ? 0 : (turn.text ?? "").length,
-      thoughtShownLen: isTurnActive ? 0 : (turn.thought ?? "").length,
+      textShownLen: isTurnActive ? 0 : textTotal,
+      thoughtShownLen: isTurnActive ? 0 : thoughtTotal,
       wasStreaming: isTurnActive,
     };
     state.turnStreams.set(key, st);
@@ -499,9 +564,8 @@ function hasPendingSmoothStream(task) {
     const key = `${task.taskId}:${turn.turnIndex}`;
     const st = state.turnStreams.get(key);
     if (!st) continue;
-    const textTarget = (turn.text ?? "").length;
-    const thoughtTarget = (turn.thought ?? "").length;
-    if (st.textShownLen < textTarget || st.thoughtShownLen < thoughtTarget) {
+    const { textTotal, thoughtTotal } = getTurnStreamTotals(turn);
+    if (st.textShownLen < textTotal || st.thoughtShownLen < thoughtTotal) {
       return true;
     }
   }
@@ -527,8 +591,7 @@ function ensureStreamLoop() {
       const st = state.turnStreams.get(key);
       if (!st) continue;
       const isTurnActive = turn.status === "running" || turn.status === "waiting_approval";
-      const thoughtTarget = turn.thought ?? "";
-      const textTarget = turn.text ?? "";
+      const { text: textTarget, thought: thoughtTarget } = getTurnStreamConcat(turn);
       let changed = false;
 
       if (st.thoughtShownLen < thoughtTarget.length) {
@@ -1085,12 +1148,96 @@ function createTurnElement(turn) {
       <div class="prompt-meta"></div>
       <div class="prompt-text"></div>
     </div>
-    <div class="turn-thought-slot"></div>
-    <div class="turn-tools-slot"></div>
-    <div class="turn-body-slot"></div>
+    <div class="turn-timeline"></div>
     <div class="turn-notices-slot"></div>
   `;
   return el;
+}
+
+function renderToolGroupHtml(task, turn, segId, toolCalls) {
+  const groupKey = `toolgroup:${task.taskId}:${turn.turnIndex}:${segId}`;
+  const groupOpen = state.expandedDetails.get(groupKey) ?? false;
+  const doneCount = toolCalls.filter((tc) => tc.status === "completed").length;
+  const failCount = toolCalls.filter((tc) => tc.status === "failed").length;
+  const runningTc = toolCalls.find(
+    (tc) => tc.status === "in_progress" || tc.status === "pending",
+  );
+  const groupDot = runningTc
+    ? "running"
+    : failCount > 0
+      ? "failed"
+      : "completed";
+
+  let hintText = "";
+  if (runningTc) {
+    hintText = `正在执行 ${runningTc.toolName}${
+      runningTc.title && runningTc.title !== runningTc.toolName ? ` · ${runningTc.title}` : ""
+    }`;
+  } else if (toolCalls.length === 1) {
+    const only = toolCalls[0];
+    hintText = `${only.toolName}${
+      only.title && only.title !== only.toolName ? ` · ${only.title}` : ""
+    }${failCount > 0 ? " · 失败" : ""}`;
+  } else {
+    hintText = `${doneCount}/${toolCalls.length} 已完成${failCount > 0 ? ` · ${failCount} 失败` : ""}`;
+  }
+
+  const itemsHtml = toolCalls
+    .map((tc) => {
+      const tcKey = `tc:${task.taskId}:${turn.turnIndex}:${tc.toolCallId}`;
+      const tcOpen = state.expandedDetails.get(tcKey) ?? false;
+      const dotStatus =
+        tc.status === "completed"
+          ? "completed"
+          : tc.status === "failed"
+            ? "failed"
+            : tc.status === "in_progress"
+              ? "running"
+              : "cancelled";
+      const locHtml = (tc.locations ?? [])
+        .map(
+          (loc) =>
+            `<button type="button" class="file-chip" data-open-file="${escapeHtml(
+              loc,
+            )}" title="在侧栏预览">${escapeHtml(loc)}</button>`,
+        )
+        .join("");
+      return `
+        <details class="tool-item" data-detail-key="${escapeHtml(tcKey)}" ${
+          tcOpen ? "open" : ""
+        }>
+          <summary class="tool-summary">
+            <span class="tool-summary-left">
+              <span class="dot dot-${dotStatus}"></span>
+              <span class="tool-name">${escapeHtml(tc.toolName)}</span>
+              <span class="tool-title">${escapeHtml(tc.title || tc.kind || "")}</span>
+            </span>
+            <span class="tool-status">${escapeHtml(tc.status)}</span>
+          </summary>
+          <div class="tool-body">
+            ${locHtml ? `<div class="files-list">${locHtml}</div>` : ""}
+            ${renderPreviewBlock(tc.preview, tc.inputSummary)}
+          </div>
+        </details>
+      `;
+    })
+    .join("");
+
+  return `
+    <details class="tool-group" data-detail-key="${escapeHtml(groupKey)}" ${
+      groupOpen ? "open" : ""
+    }>
+      <summary class="tool-group-summary">
+        <span class="tool-group-left">
+          <span class="dot dot-${groupDot}"></span>
+          <strong>工具调用 (${toolCalls.length})</strong>
+          <span class="tool-group-hint">${escapeHtml(hintText)}</span>
+        </span>
+        <span>▾</span>
+      </summary>
+      <div class="tool-group-body">${itemsHtml}</div>
+    </details>
+  `;
 }
 
 function updateTurnElement(el, task, turn) {
@@ -1130,233 +1277,312 @@ function updateTurnElement(el, task, turn) {
     el.querySelector(".prompt-text").textContent = turn.prompt;
   }
 
-  // 2. Thought box (persistent DOM node with smooth chunk streaming & auto-scroll bottom)
+  // 2. Interleaved timeline (thought, tool batches, step text, final assistant reply)
   const streamState = getOrInitTurnStream(task.taskId, turn);
-  const thoughtSlot = el.querySelector(".turn-thought-slot");
-  const fullThought = turn.thought ?? "";
-  const shownThought = fullThought.slice(0, streamState.thoughtShownLen);
-  const thoughtKey = `thought:${task.taskId}:${turn.turnIndex}`;
-  if (fullThought.trim()) {
-    let detailsEl = thoughtSlot.querySelector("details.thought-box");
-    if (!detailsEl) {
-      const defaultOpen = isTurnActive && !(turn.text && turn.text.trim());
-      const isOpen = state.expandedDetails.has(thoughtKey)
-        ? state.expandedDetails.get(thoughtKey)
-        : defaultOpen;
-      detailsEl = document.createElement("details");
-      detailsEl.className = "thought-box";
-      detailsEl.dataset.detailKey = thoughtKey;
-      detailsEl.open = isOpen;
-      detailsEl.innerHTML = `
-        <summary class="thought-summary">
-          <span>思考过程</span>
-          <span class="thought-len"></span>
-        </summary>
-        <div class="thought-content" data-thought-key="${escapeHtml(thoughtKey)}"></div>
-      `;
-      thoughtSlot.appendChild(detailsEl);
-    }
-
-    const contentEl = detailsEl.querySelector(".thought-content");
-    const lenEl = detailsEl.querySelector(".thought-len");
-    const thoughtSig = `${shownThought.length}/${fullThought.length}`;
-    if (el.dataset.thoughtSig !== thoughtSig) {
-      el.dataset.thoughtSig = thoughtSig;
-      lenEl.textContent = `${fullThought.length} 字`;
-      const userScrolledUp = state.thoughtUserScrolled.get(thoughtKey) === true;
-      const prevTop = contentEl.scrollTop;
-      contentEl.textContent = shownThought;
-      if (!userScrolledUp) {
-        contentEl.scrollTop = contentEl.scrollHeight;
-      } else {
-        contentEl.scrollTop = prevTop;
-      }
-    }
-  } else if (thoughtSlot.childElementCount > 0) {
-    thoughtSlot.innerHTML = "";
-    el.dataset.thoughtSig = "";
-  }
-
-  // 3. Collapsible Tool Calls Group (all tool calls collapse into 1 summary row by default)
-  const toolsSlot = el.querySelector(".turn-tools-slot");
-  const toolCalls = turn.toolCalls ?? [];
-  if (toolCalls.length > 0) {
-    const toolsSig = toolCalls
-      .map((tc) => `${tc.toolCallId}:${tc.status}:${tc.updatedAt}`)
-      .join("|");
-    if (el.dataset.toolsSig !== toolsSig) {
-      el.dataset.toolsSig = toolsSig;
-      const groupKey = `toolgroup:${task.taskId}:${turn.turnIndex}`;
-      const groupOpen = state.expandedDetails.get(groupKey) ?? false;
-      const doneCount = toolCalls.filter((tc) => tc.status === "completed").length;
-      const failCount = toolCalls.filter((tc) => tc.status === "failed").length;
-      const runningTc = toolCalls.find(
-        (tc) => tc.status === "in_progress" || tc.status === "pending",
-      );
-      const groupDot = runningTc
-        ? "running"
-        : failCount > 0
-          ? "failed"
-          : "completed";
-      const hintText = runningTc
-        ? `正在执行 ${runningTc.toolName}${runningTc.title && runningTc.title !== runningTc.toolName ? ` · ${runningTc.title}` : ""}`
-        : `${doneCount}/${toolCalls.length} 已完成${failCount > 0 ? ` · ${failCount} 失败` : ""}`;
-
-      const itemsHtml = toolCalls
-        .map((tc) => {
-          const tcKey = `tc:${task.taskId}:${turn.turnIndex}:${tc.toolCallId}`;
-          const tcOpen = state.expandedDetails.get(tcKey) ?? false;
-          const dotStatus =
-            tc.status === "completed"
-              ? "completed"
-              : tc.status === "failed"
-                ? "failed"
-                : tc.status === "in_progress"
-                  ? "running"
-                  : "cancelled";
-          const locHtml = (tc.locations ?? [])
-            .map(
-              (loc) =>
-                `<button type="button" class="file-chip" data-open-file="${escapeHtml(
-                  loc,
-                )}" title="在侧栏预览">${escapeHtml(loc)}</button>`,
-            )
-            .join("");
-          return `
-            <details class="tool-item" data-detail-key="${escapeHtml(tcKey)}" ${
-              tcOpen ? "open" : ""
-            }>
-              <summary class="tool-summary">
-                <span class="tool-summary-left">
-                  <span class="dot dot-${dotStatus}"></span>
-                  <span class="tool-name">${escapeHtml(tc.toolName)}</span>
-                  <span class="tool-title">${escapeHtml(tc.title || tc.kind || "")}</span>
-                </span>
-                <span class="tool-status">${escapeHtml(tc.status)}</span>
-              </summary>
-              <div class="tool-body">
-                ${locHtml ? `<div class="files-list">${locHtml}</div>` : ""}
-                ${renderPreviewBlock(tc.preview, tc.inputSummary)}
-              </div>
-            </details>
-          `;
-        })
-        .join("");
-
-      toolsSlot.innerHTML = `
-        <details class="tool-group" data-detail-key="${escapeHtml(groupKey)}" ${
-          groupOpen ? "open" : ""
-        }>
-          <summary class="tool-group-summary">
-            <span class="tool-group-left">
-              <span class="dot dot-${groupDot}"></span>
-              <strong>工具调用 (${toolCalls.length})</strong>
-              <span class="tool-group-hint">${escapeHtml(hintText)}</span>
-            </span>
-            <span>▾</span>
-          </summary>
-          <div class="tool-group-body">${itemsHtml}</div>
-        </details>
-      `;
-    }
-  } else if (toolsSlot.childElementCount > 0) {
-    toolsSlot.innerHTML = "";
-    el.dataset.toolsSig = "";
-  }
-
-  // 4. Assistant response body with speaker header + block-level smooth LLM chunk streaming
-  const bodySlot = el.querySelector(".turn-body-slot");
-  const fullText = turn.text ?? "";
-  const shownText = fullText.slice(0, streamState.textShownLen);
-  const isCatchingUp = streamState.textShownLen < fullText.length;
-  const showStreamCursor = isTurnActive || isCatchingUp;
+  const timelineEl = el.querySelector(".turn-timeline");
+  const segments = getEffectiveSegments(turn);
+  const tcById = new Map((turn.toolCalls ?? []).map((tc) => [tc.toolCallId, tc]));
   const assistantName = task.harnessDisplayName || task.harness || "ACP 助手";
-  const cardStateCls = showStreamCursor
-    ? "is-streaming"
-    : turn.status === "failed"
-      ? "is-error"
-      : "";
 
-  if (shownText.trim() || fullText.trim()) {
-    const bodyExpandKey = `body:${task.taskId}:${turn.turnIndex}`;
-    const isBodyExpanded = state.expandedCards.has(bodyExpandKey);
-    let cardEl = bodySlot.querySelector(".assistant-card");
-    if (!cardEl) {
-      bodySlot.innerHTML = `<div class="assistant-card ${cardStateCls}">
-        <div class="assistant-header">
-          <div class="assistant-header-left">
-            <span class="role-tag role-tag-assistant"></span>
-            <span class="assistant-reply-to"></span>
-          </div>
-          <span class="assistant-header-right"></span>
-        </div>
-        <div class="assistant-body" data-body-key="${escapeHtml(bodyExpandKey)}">
-          <div class="markdown-body"></div>
-        </div>
-      </div>`;
-      cardEl = bodySlot.querySelector(".assistant-card");
+  // Find the last non-empty text segment; render it as the full assistant-card only if no tool batch follows it.
+  let lastTextSegIdx = -1;
+  let lastToolSegIdx = -1;
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (seg.type === "text" && (seg.text ?? "").trim()) {
+      lastTextSegIdx = i;
+    } else if (seg.type === "tools" && Array.isArray(seg.toolCallIds) && seg.toolCallIds.length > 0) {
+      lastToolSegIdx = i;
     }
+  }
+  const hasFinalCardText = lastTextSegIdx >= 0 && lastTextSegIdx > lastToolSegIdx;
+  const { textTotal } = getTurnStreamTotals(turn);
+  const isTextCatchingUp = streamState.textShownLen < textTotal;
 
-    cardEl.className = `assistant-card ${cardStateCls} ${isBodyExpanded ? "is-expanded" : ""}`.trim();
-    const showExpandBtn = fullText.length > 360;
-    const headerSig = `${assistantName}|${replyToLabel}|${showStreamCursor ? 1 : 0}|${
-      turn.turnIndex
-    }|${isBodyExpanded ? 1 : 0}|${showExpandBtn ? 1 : 0}`;
-    if (cardEl.dataset.headerSig !== headerSig) {
-      cardEl.dataset.headerSig = headerSig;
-      cardEl.querySelector(".role-tag-assistant").textContent = assistantName;
-      cardEl.querySelector(".assistant-reply-to").textContent = replyToLabel;
-      const expandBtnHtml = showExpandBtn
-        ? `<button type="button" class="btn btn-sm btn-ghost" data-toggle-expand="${escapeHtml(
-            bodyExpandKey,
-          )}">${isBodyExpanded ? "收起" : "展开"}</button>`
-        : "";
-      const rightActionHtml = !showStreamCursor
-        ? `<button type="button" class="btn btn-sm btn-ghost" data-copy-turn="${turn.turnIndex}" title="复制本轮回答">复制</button>`
-        : `<span class="chip chip-info" style="font-size:10px;">输出中</span>`;
-      cardEl.querySelector(".assistant-header-right").innerHTML = `${expandBtnHtml}${rightActionHtml}`;
-    }
+  // Build visible segment descriptors with stream slices
+  const renderItems = [];
+  let textOffset = 0;
+  let thoughtOffset = 0;
 
-    const bodyEl = cardEl.querySelector(".assistant-body");
-    const mdContainer = cardEl.querySelector(".markdown-body");
-    const mdSig = `${shownText.length}|${showStreamCursor ? 1 : 0}`;
-    if (cardEl.dataset.mdSig !== mdSig) {
-      cardEl.dataset.mdSig = mdSig;
-      const userScrolledUp = state.bodyUserScrolled.get(bodyExpandKey) === true;
-      const prevBodyTop = bodyEl.scrollTop;
-      patchMarkdownBlocks(mdContainer, shownText, showStreamCursor);
-      if (showStreamCursor && !isBodyExpanded && !userScrolledUp) {
-        bodyEl.scrollTop = bodyEl.scrollHeight;
-      } else if (!isBodyExpanded) {
-        bodyEl.scrollTop = prevBodyTop;
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (seg.type === "thought") {
+      const fullThought = seg.text ?? "";
+      const sliceLen = Math.max(
+        0,
+        Math.min(fullThought.length, streamState.thoughtShownLen - thoughtOffset),
+      );
+      thoughtOffset += fullThought.length;
+      if (fullThought.trim()) {
+        renderItems.push({
+          id: seg.id,
+          kind: "thought",
+          fullText: fullThought,
+          shownText: fullThought.slice(0, sliceLen),
+        });
+      }
+    } else if (seg.type === "tools") {
+      const batchCalls = (seg.toolCallIds ?? [])
+        .map((id) => tcById.get(id))
+        .filter(Boolean);
+      if (batchCalls.length > 0) {
+        renderItems.push({
+          id: seg.id,
+          kind: "tools",
+          toolCalls: batchCalls,
+        });
+      }
+    } else if (seg.type === "text") {
+      const fullSegText = seg.text ?? "";
+      const sliceLen = Math.max(
+        0,
+        Math.min(fullSegText.length, streamState.textShownLen - textOffset),
+      );
+      textOffset += fullSegText.length;
+      if (fullSegText.trim()) {
+        const isFinalCard = hasFinalCardText && i === lastTextSegIdx;
+        const isLastText = i === lastTextSegIdx;
+        const isSegCatchingUp = sliceLen < fullSegText.length;
+        const showCursor = isSegCatchingUp || (isLastText && isTurnActive && !hasFinalCardText ? false : isLastText && (isTurnActive || isTextCatchingUp));
+        renderItems.push({
+          id: seg.id,
+          kind: isFinalCard ? "final_text" : "step_text",
+          fullText: fullSegText,
+          shownText: fullSegText.slice(0, sliceLen),
+          showCursor,
+        });
       }
     }
-  } else if (isTurnActive) {
-    const waitSig = `wait:${turn.status}:${assistantName}`;
-    if (bodySlot.dataset.waitSig !== waitSig) {
-      bodySlot.dataset.waitSig = waitSig;
-      bodySlot.innerHTML = `<div class="notice-box notice-info">${
-        turn.status === "waiting_approval"
-          ? `${escapeHtml(assistantName)} 已暂停，等待你在上方审批卡片中确认权限…`
-          : `${escapeHtml(assistantName)} 正在执行并实时回传进展…`
-      }</div>`;
-    }
-  } else if (bodySlot.childElementCount > 0) {
-    bodySlot.innerHTML = "";
-    bodySlot.dataset.waitSig = "";
   }
 
-  // 5. Notices (warnings, elicitations, deniedPermissions, error)
+  if (renderItems.length === 0) {
+    if (isTurnActive) {
+      const waitSig = `wait:${turn.status}:${assistantName}`;
+      if (timelineEl.dataset.waitSig !== waitSig) {
+        timelineEl.dataset.waitSig = waitSig;
+        timelineEl.innerHTML = `<div class="notice-box notice-info">${
+          turn.status === "waiting_approval"
+            ? `${escapeHtml(assistantName)} 已暂停，等待你在上方审批卡片中确认权限…`
+            : `${escapeHtml(assistantName)} 正在执行并实时回传进展…`
+        }</div>`;
+      }
+    } else if (timelineEl.childElementCount > 0) {
+      timelineEl.innerHTML = "";
+      timelineEl.dataset.waitSig = "";
+    }
+  } else {
+    if (timelineEl.dataset.waitSig) {
+      timelineEl.innerHTML = "";
+      timelineEl.dataset.waitSig = "";
+    }
+
+    const existingNodes = new Map();
+    for (const child of Array.from(timelineEl.children)) {
+      if (child.dataset.segId) {
+        existingNodes.set(child.dataset.segId, child);
+      } else {
+        child.remove();
+      }
+    }
+
+    const validIds = new Set(renderItems.map((it) => it.id));
+    for (const [id, node] of existingNodes.entries()) {
+      if (!validIds.has(id)) {
+        node.remove();
+        existingNodes.delete(id);
+      }
+    }
+
+    for (let idx = 0; idx < renderItems.length; idx += 1) {
+      const item = renderItems[idx];
+      let segEl = existingNodes.get(item.id);
+      if (!segEl || segEl.dataset.segKind !== item.kind) {
+        const nextEl = document.createElement("div");
+        nextEl.className = "timeline-seg";
+        nextEl.dataset.segId = item.id;
+        nextEl.dataset.segKind = item.kind;
+        if (segEl) {
+          segEl.replaceWith(nextEl);
+        } else {
+          timelineEl.appendChild(nextEl);
+        }
+        segEl = nextEl;
+        existingNodes.set(item.id, segEl);
+      }
+
+      // Ensure DOM order matches renderItems order
+      if (timelineEl.children[idx] !== segEl) {
+        timelineEl.insertBefore(segEl, timelineEl.children[idx] ?? null);
+      }
+
+      if (item.kind === "thought") {
+        const thoughtKey = `thought:${task.taskId}:${turn.turnIndex}:${item.id}`;
+        let detailsEl = segEl.querySelector("details.thought-box");
+        if (!detailsEl) {
+          const defaultOpen = isTurnActive && lastTextSegIdx < 0;
+          const isOpen = state.expandedDetails.has(thoughtKey)
+            ? state.expandedDetails.get(thoughtKey)
+            : defaultOpen;
+          detailsEl = document.createElement("details");
+          detailsEl.className = "thought-box";
+          detailsEl.dataset.detailKey = thoughtKey;
+          detailsEl.open = isOpen;
+          detailsEl.innerHTML = `
+            <summary class="thought-summary">
+              <span>思考过程</span>
+              <span class="thought-len"></span>
+            </summary>
+            <div class="thought-content" data-thought-key="${escapeHtml(thoughtKey)}"></div>
+          `;
+          segEl.appendChild(detailsEl);
+        }
+        const contentEl = detailsEl.querySelector(".thought-content");
+        const lenEl = detailsEl.querySelector(".thought-len");
+        const sig = `${item.shownText.length}/${item.fullText.length}`;
+        if (segEl.dataset.segSig !== sig) {
+          segEl.dataset.segSig = sig;
+          lenEl.textContent = `${item.fullText.length} 字`;
+          const userScrolledUp = state.thoughtUserScrolled.get(thoughtKey) === true;
+          const prevTop = contentEl.scrollTop;
+          contentEl.textContent = item.shownText;
+          if (!userScrolledUp) {
+            contentEl.scrollTop = contentEl.scrollHeight;
+          } else {
+            contentEl.scrollTop = prevTop;
+          }
+        }
+      } else if (item.kind === "tools") {
+        const toolsSig = item.toolCalls
+          .map((tc) => `${tc.toolCallId}:${tc.status}:${tc.updatedAt}`)
+          .join("|");
+        if (segEl.dataset.segSig !== toolsSig) {
+          segEl.dataset.segSig = toolsSig;
+          segEl.innerHTML = renderToolGroupHtml(task, turn, item.id, item.toolCalls);
+        }
+      } else if (item.kind === "step_text") {
+        let stepEl = segEl.querySelector(".timeline-step-text");
+        if (!stepEl) {
+          segEl.innerHTML = `<div class="timeline-step-text"><div class="markdown-body"></div></div>`;
+          stepEl = segEl.querySelector(".timeline-step-text");
+        }
+        stepEl.classList.toggle("is-streaming", item.showCursor);
+        const mdContainer = stepEl.querySelector(".markdown-body");
+        const sig = `${item.shownText.length}|${item.showCursor ? 1 : 0}`;
+        if (segEl.dataset.segSig !== sig) {
+          segEl.dataset.segSig = sig;
+          patchMarkdownBlocks(mdContainer, item.shownText, item.showCursor);
+        }
+      } else if (item.kind === "final_text") {
+        const bodyExpandKey = `body:${task.taskId}:${turn.turnIndex}`;
+        const isBodyExpanded = state.expandedCards.has(bodyExpandKey);
+        const cardStateCls = item.showCursor
+          ? "is-streaming"
+          : turn.status === "failed"
+            ? "is-error"
+            : "";
+
+        let cardEl = segEl.querySelector(".assistant-card");
+        if (!cardEl) {
+          segEl.innerHTML = `<div class="assistant-card ${cardStateCls}">
+            <div class="assistant-header">
+              <div class="assistant-header-left">
+                <span class="role-tag role-tag-assistant"></span>
+                <span class="assistant-reply-to"></span>
+              </div>
+              <span class="assistant-header-right"></span>
+            </div>
+            <div class="assistant-body" data-body-key="${escapeHtml(bodyExpandKey)}">
+              <div class="markdown-body"></div>
+            </div>
+          </div>`;
+          cardEl = segEl.querySelector(".assistant-card");
+        }
+
+        cardEl.className = `assistant-card ${cardStateCls} ${
+          isBodyExpanded ? "is-expanded" : ""
+        }`.trim();
+        const showExpandBtn = item.fullText.length > 360;
+        const headerSig = `${assistantName}|${replyToLabel}|${item.showCursor ? 1 : 0}|${
+          turn.turnIndex
+        }|${isBodyExpanded ? 1 : 0}|${showExpandBtn ? 1 : 0}`;
+        if (cardEl.dataset.headerSig !== headerSig) {
+          cardEl.dataset.headerSig = headerSig;
+          cardEl.querySelector(".role-tag-assistant").textContent = assistantName;
+          cardEl.querySelector(".assistant-reply-to").textContent = replyToLabel;
+          const expandBtnHtml = showExpandBtn
+            ? `<button type="button" class="btn btn-sm btn-ghost" data-toggle-expand="${escapeHtml(
+                bodyExpandKey,
+              )}">${isBodyExpanded ? "收起" : "展开"}</button>`
+            : "";
+          const rightActionHtml = !item.showCursor
+            ? `<button type="button" class="btn btn-sm btn-ghost" data-copy-turn="${turn.turnIndex}" title="复制本轮回答">复制</button>`
+            : `<span class="chip chip-info" style="font-size:10px;">输出中</span>`;
+          cardEl.querySelector(".assistant-header-right").innerHTML = `${expandBtnHtml}${rightActionHtml}`;
+        }
+
+        const bodyEl = cardEl.querySelector(".assistant-body");
+        const mdContainer = cardEl.querySelector(".markdown-body");
+        const mdSig = `${item.shownText.length}|${item.showCursor ? 1 : 0}`;
+        if (cardEl.dataset.mdSig !== mdSig) {
+          cardEl.dataset.mdSig = mdSig;
+          const userScrolledUp = state.bodyUserScrolled.get(bodyExpandKey) === true;
+          const prevBodyTop = bodyEl.scrollTop;
+          patchMarkdownBlocks(mdContainer, item.shownText, item.showCursor);
+          if (item.showCursor && !isBodyExpanded && !userScrolledUp) {
+            bodyEl.scrollTop = bodyEl.scrollHeight;
+          } else if (!isBodyExpanded) {
+            bodyEl.scrollTop = prevBodyTop;
+          }
+        }
+      }
+    }
+  }
+
+  // 5. Notices (warnings, elicitations, agent approval audit, deniedPermissions, error)
   const noticesSlot = el.querySelector(".turn-notices-slot");
+  const agentAudits = (turn.approvalAudit ?? []).filter((a) => a.actor === "agent");
+  const auditKey = `audit:${task.taskId}:${turn.turnIndex}`;
+  const auditOpen = state.expandedDetails.get(auditKey) ?? false;
   const noticeSig = JSON.stringify({
     w: turn.warnings?.length ?? 0,
     e: turn.elicitations?.length ?? 0,
+    a: agentAudits.length,
+    ao: auditOpen ? 1 : 0,
     d: turn.deniedPermissions?.length ?? 0,
     err: turn.error ?? "",
   });
   if (el.dataset.noticeSig !== noticeSig) {
     el.dataset.noticeSig = noticeSig;
     const parts = [];
+    if (agentAudits.length > 0) {
+      const allowedCount = agentAudits.filter((a) => a.approved).length;
+      const rejectedCount = agentAudits.length - allowedCount;
+      const summaryParts = [];
+      if (allowedCount > 0) summaryParts.push(`放行 ${allowedCount}`);
+      if (rejectedCount > 0) summaryParts.push(`拒绝 ${rejectedCount}`);
+      const auditItemsHtml = agentAudits
+        .map((a) => {
+          const icon = a.approved ? "✓" : "✕";
+          const decisionText =
+            a.decision === "allow_edits_turn"
+              ? "本轮放行编辑"
+              : a.decision === "allow_once"
+                ? "允许本次"
+                : "拒绝";
+          const reasonHtml = a.reason ? ` — ${escapeHtml(a.reason)}` : "";
+          return `<div>${icon} <code>${escapeHtml(a.toolName)}</code> (${escapeHtml(
+            decisionText,
+          )})${reasonHtml}</div>`;
+        })
+        .join("");
+      parts.push(
+        `<details class="thought-box" data-detail-key="${escapeHtml(auditKey)}" ${
+          auditOpen ? "open" : ""
+        }><summary class="thought-summary"><span>Agent 代理审批 (${agentAudits.length})</span><span class="thought-len">${escapeHtml(
+          summaryParts.join(" · "),
+        )}</span></summary><div class="thought-content">${auditItemsHtml}</div></details>`,
+      );
+    }
     if (turn.elicitations?.length > 0) {
       parts.push(
         `<div class="notice-box notice-info"><strong>外部 Agent 提问：</strong>${turn.elicitations
@@ -2004,9 +2230,10 @@ async function handleDelegatedClick(event) {
   if (copyTurnBtn) {
     const idx = Number(copyTurnBtn.getAttribute("data-copy-turn"));
     const turn = state.activeTask?.turns?.find((t) => t.turnIndex === idx);
-    if (turn?.text) {
-      const ok = await copyToClipboard(turn.text);
-      showToast(ok ? `已复制第 ${idx} 轮回答` : "复制失败");
+    const finalText = extractTurnFinalText(turn);
+    if (finalText) {
+      const ok = await copyToClipboard(finalText);
+      showToast(ok ? `已复制第 ${idx} 轮结论` : "复制失败");
     }
     return;
   }
@@ -2102,7 +2329,7 @@ async function handleDelegatedClick(event) {
   } else if (action === "copy-result") {
     const task = state.activeTask;
     const lastTurn = task?.turns?.[task.turns.length - 1];
-    const ok = await copyToClipboard(lastTurn?.text || buildHandoffText(task));
+    const ok = await copyToClipboard(extractTurnFinalText(lastTurn) || buildHandoffText(task));
     showToast(ok ? "已复制任务结论" : "复制失败");
   }
 }

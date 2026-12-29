@@ -13,7 +13,7 @@ import { TaskManager } from "./task-manager.mjs";
 
 export { APPROVAL_POLICIES };
 
-const DEFAULT_TIMEOUT_SECONDS = 300;
+const DEFAULT_TIMEOUT_SECONDS = 1800;
 
 function extractTextFromContent(content) {
   if (!content) return "";
@@ -257,6 +257,15 @@ export class AcpHub {
       case "agent_message_chunk": {
         const text = extractTextFromContent(update.content);
         if (text) {
+          if (turn.lastEventType && turn.lastEventType !== "text" && turn.textChunks.length > 0) {
+            const prev = turn.textChunks[turn.textChunks.length - 1];
+            if (!prev.endsWith("\n") && !text.startsWith("\n")) {
+              turn.textChunks.push("\n\n");
+            } else if (prev.endsWith("\n") && !prev.endsWith("\n\n") && !text.startsWith("\n")) {
+              turn.textChunks.push("\n");
+            }
+          }
+          turn.lastEventType = "text";
           turn.textChunks.push(text);
           if (turn.taskId) {
             this.taskManager.appendMessageChunk(turn.taskId, turn.turnIndex, text);
@@ -267,6 +276,7 @@ export class AcpHub {
       case "agent_thought_chunk": {
         const text = extractTextFromContent(update.content);
         if (text) {
+          turn.lastEventType = "thought";
           turn.thoughtChunks.push(text);
           if (turn.taskId) {
             this.taskManager.appendThoughtChunk(turn.taskId, turn.turnIndex, text);
@@ -275,6 +285,7 @@ export class AcpHub {
         break;
       }
       case "tool_call": {
+        const isNewTool = !turn.toolCalls.has(update.toolCallId);
         const existing = turn.toolCalls.get(update.toolCallId) ?? {};
         const meta = extractToolMeta(update, existing);
         const status = update.status ?? existing.status ?? "pending";
@@ -283,12 +294,16 @@ export class AcpHub {
           ...meta,
           status,
         });
+        if (isNewTool) {
+          turn.lastEventType = "tool";
+        }
         if (turn.taskId) {
           this.taskManager.upsertToolCall(turn.taskId, turn.turnIndex, meta, status);
         }
         break;
       }
       case "tool_call_update": {
+        const isNewTool = !turn.toolCalls.has(update.toolCallId);
         const existing = turn.toolCalls.get(update.toolCallId) ?? {
           toolCallId: update.toolCallId,
         };
@@ -299,6 +314,9 @@ export class AcpHub {
           ...meta,
           status,
         });
+        if (isNewTool) {
+          turn.lastEventType = "tool";
+        }
         if (turn.taskId) {
           this.taskManager.upsertToolCall(turn.taskId, turn.turnIndex, meta, status);
         }
@@ -346,6 +364,11 @@ export class AcpHub {
       }
 
       if (!interactiveRes.approved && !interactiveRes.cancelled && turn) {
+        const baseReason = interactiveRes.timedOut
+          ? "approval_timeout"
+          : interactiveRes.actor === "agent"
+            ? "rejected_by_agent"
+            : "rejected_by_user";
         const deniedItem = {
           harness: harnessId,
           toolName: toolMeta.toolName,
@@ -354,7 +377,7 @@ export class AcpHub {
           locations: (toolMeta.locations ?? []).map((loc) => loc.path).filter(Boolean),
           inputSummary: summarizeInput(toolMeta.rawInput),
           policy,
-          reason: interactiveRes.timedOut ? "approval_timeout" : "rejected_by_user",
+          reason: interactiveRes.reason ? `${baseReason}: ${interactiveRes.reason}` : baseReason,
         };
         turn.deniedPermissions.push(deniedItem);
         this.taskManager.recordDeniedPermission(turn.taskId, turn.turnIndex, deniedItem);
@@ -831,6 +854,7 @@ export class AcpHub {
       approvalPolicy: effectivePolicy,
       textChunks: [],
       thoughtChunks: [],
+      lastEventType: null,
       toolCalls: new Map(),
       deniedPermissions: [],
       elicitations: [],
@@ -1214,6 +1238,14 @@ export class AcpHub {
     });
   }
 
+  async waitTasks(taskIds, { timeoutSeconds = 120, returnOnApproval = false } = {}) {
+    const bounded = Math.min(Math.max(1, timeoutSeconds ?? 120), 150);
+    return this.taskManager.waitForTasks(taskIds, {
+      timeoutSeconds: bounded,
+      returnOnApproval,
+    });
+  }
+
   async cancelTask(taskId) {
     const task = this.taskManager.getTask(taskId);
     if (!task) {
@@ -1253,8 +1285,8 @@ export class AcpHub {
     };
   }
 
-  resolveApproval(approvalId, decision) {
-    const res = this.taskManager.resolveApproval(approvalId, decision);
+  resolveApproval(approvalId, decision, options = {}) {
+    const res = this.taskManager.resolveApproval(approvalId, decision, options);
     return {
       ...res,
       workspace: this.getWorkspaceSnapshot({ activeTaskId: res.taskId }),

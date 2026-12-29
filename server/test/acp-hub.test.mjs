@@ -127,6 +127,8 @@ describe("HarnessRegistry", () => {
         { type: "command", command: "cursor-agent", args: ["acp"] },
       ]);
       assert.equal(registry.get("cursor").defaultApprovalPolicy, "read_only");
+      assert.equal(registry.get("claude").timeoutSeconds, 1800);
+      assert.equal(registry.get("custom-a").timeoutSeconds, 1800);
       assert.equal(registry.get("custom-a").clientCapabilities.fs, true);
       assert.equal(registry.get("custom-a").clientCapabilities.terminal, false);
 
@@ -514,6 +516,7 @@ describe("MCP Server end-to-end over stdio", () => {
         "acp_new_session",
         "acp_open_dashboard",
         "acp_prompt",
+        "acp_resolve_approval",
         "acp_ui_cancel_task",
         "acp_ui_clear_completed_tasks",
         "acp_ui_close_task_session",
@@ -612,6 +615,34 @@ describe("MCP Server end-to-end over stdio", () => {
       assert.match(waited.content[0].text, /status=completed/);
       assert.match(waited.content[0].text, /stream_part_1 stream_part_2/);
       assert.match(waited.content[0].text, /README\.md/);
+
+      // Verify interleaved task wait output returns only final conclusion segment and compact tool counts
+      const dispatchedInterleaved = await client.callTool({
+        name: "acp_dispatch_task",
+        arguments: {
+          harness: "mock",
+          cwd: workdir,
+          title: "Interleaved Handoff Check",
+          prompt: "interleaved_task",
+          approval_policy: "read_only",
+        },
+      });
+      assert.equal(dispatchedInterleaved.isError, undefined);
+      const waitedInterleaved = await client.callTool({
+        name: "acp_wait_task",
+        arguments: {
+          task_id: dispatchedInterleaved.structuredContent.activeTaskId,
+          timeout_seconds: 15,
+        },
+      });
+      assert.equal(waitedInterleaved.isError, undefined);
+      const waitText = waitedInterleaved.content[0].text;
+      assert.match(waitText, /tool_calls \(3\):/);
+      assert.match(waitText, /最终结论：全部检查完成。/);
+      assert.ok(
+        !waitText.includes("第一步：读取文档。"),
+        "acp_wait_task should omit intermediate step narration when a final conclusion segment exists",
+      );
 
       // Verify dashboard entry + app-only tools workflow & disk persistence
       const dashOpen = await client.callTool({ name: "acp_open_dashboard", arguments: {} });
@@ -726,7 +757,7 @@ describe("MCP Server end-to-end over stdio", () => {
     try {
       await client.connect(transport);
       const toolsRes = await client.listTools();
-      assert.equal(toolsRes.tools.length, 23);
+      assert.equal(toolsRes.tools.length, 24);
 
       const readRes = await client.readResource({ uri: "ui://acp-hub/dashboard.html" });
       assert.equal(readRes.contents[0].mimeType, "text/html;profile=mcp-app");
@@ -1079,4 +1110,237 @@ describe("Async task delegation & interactive permission approvals", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("preserves interleaved text and tool call batches in turn.segments and inserts paragraph breaks", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "acp-hub-segments-"));
+    const tasksFile = join(tmpDir, "acp-tasks.json");
+    const harnessCfg = {
+      defaultHarness: "mock",
+      harnesses: {
+        mock: {
+          displayName: "Segment Mock",
+          command: "node",
+          args: [MOCK_AGENT],
+          env: { MOCK_AGENT_NAME: "segment-mock" },
+        },
+      },
+    };
+
+    const hub = new AcpHub({
+      inlineConfig: harnessCfg,
+      tasksStorePath: tasksFile,
+    });
+
+    try {
+      const dispatched = await hub.dispatchTask({
+        harness: "mock",
+        cwd: tmpDir,
+        title: "Interleaved Batches",
+        prompt: "interleaved_task",
+        approvalPolicy: "read_only",
+      });
+      const waited = await hub.waitTask(dispatched.taskId, { timeoutSeconds: 10 });
+      assert.equal(waited.task.status, "completed");
+
+      const turn = waited.task.turns[0];
+      assert.equal(turn.segments.length, 5);
+      assert.deepEqual(
+        turn.segments.map((s) => s.type),
+        ["text", "tools", "text", "tools", "text"],
+      );
+      assert.equal(turn.segments[0].text, "第一步：读取文档。");
+      assert.deepEqual(turn.segments[1].toolCallIds, ["tc_batch1_a", "tc_batch1_b"]);
+      assert.equal(turn.segments[2].text, "第二步：查看实现。");
+      assert.deepEqual(turn.segments[3].toolCallIds, ["tc_batch2_a"]);
+      assert.equal(turn.segments[4].text, "最终结论：全部检查完成。");
+
+      // Flat turn.text must separate cross-tool batches with blank lines while keeping contiguous chunks joined
+      assert.equal(
+        turn.text,
+        "第一步：读取文档。\n\n第二步：查看实现。\n\n最终结论：全部检查完成。",
+      );
+
+      // Synchronous prompt() text also preserves paragraph breaks across tool boundaries
+      const s = await hub.newSession({ harness: "mock", cwd: tmpDir, approvalPolicy: "read_only" });
+      const syncRes = await hub.prompt({ sessionId: s.sessionId, message: "interleaved_task" });
+      assert.equal(
+        syncRes.text,
+        "第一步：读取文档。\n\n第二步：查看实现。\n\n最终结论：全部检查完成。",
+      );
+      await hub.closeSession(s.sessionId);
+    } finally {
+      await hub.dispose();
+    }
+
+      // Verify persisted segments survive restart
+      const hubRestored = new AcpHub({
+        inlineConfig: harnessCfg,
+        tasksStorePath: tasksFile,
+      });
+      try {
+        const ws = hubRestored.getWorkspaceSnapshot();
+        const restoredTurn = ws.activeTask.turns[0];
+        assert.deepEqual(
+          restoredTurn.segments.map((s) => s.type),
+          ["text", "tools", "text", "tools", "text"],
+        );
+        assert.deepEqual(restoredTurn.segments[1].toolCallIds, ["tc_batch1_a", "tc_batch1_b"]);
+      } finally {
+        await hubRestored.dispose();
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    test("supports delegated agent approval with audit trail and blocks allow_all_turn for agent actor", async () => {
+      const tmpDir = mkdtempSync(join(tmpdir(), "acp-hub-agent-apr-"));
+      const hub = new AcpHub({
+        inlineConfig: {
+          defaultHarness: "mock",
+          harnesses: {
+            mock: {
+              displayName: "Agent Approval Mock",
+              command: "node",
+              args: [MOCK_AGENT],
+              env: { MOCK_AGENT_NAME: "agent-apr-mock" },
+            },
+          },
+        },
+      });
+
+      try {
+        // 1. Agent actor cannot escalate to allow_all_turn, but can allow_once with reason
+        const d1 = await hub.dispatchTask({
+          harness: "mock",
+          cwd: tmpDir,
+          prompt: "perm:execute:Bash",
+          approvalPolicy: "interactive",
+        });
+        const paused1 = await hub.waitTask(d1.taskId, {
+          timeoutSeconds: 10,
+          returnOnApproval: true,
+        });
+        assert.equal(paused1.task.status, "waiting_approval");
+        const aprId1 = paused1.task.pendingApprovals[0].approvalId;
+
+        assert.throws(
+          () => hub.resolveApproval(aprId1, "allow_all_turn", { actor: "agent" }),
+          /Invalid approval decision "allow_all_turn" for actor "agent"/,
+        );
+
+        const res1 = hub.resolveApproval(aprId1, "allow_once", {
+          actor: "agent",
+          reason: "测试命令在允许范围内",
+        });
+        assert.equal(res1.approved, true);
+        assert.equal(res1.actor, "agent");
+
+        const done1 = await hub.waitTask(d1.taskId, { timeoutSeconds: 10 });
+        assert.equal(done1.task.status, "completed");
+        assert.match(done1.task.turns[0].text, /perm_result:approved:allow-once-id/);
+        assert.equal(done1.task.turns[0].approvalAudit.length, 1);
+        assert.equal(done1.task.turns[0].approvalAudit[0].actor, "agent");
+        assert.equal(done1.task.turns[0].approvalAudit[0].reason, "测试命令在允许范围内");
+
+        // 2. Agent rejection records rejected_by_agent with reason
+        const d2 = await hub.followUpTask({
+          taskId: d1.taskId,
+          message: "perm:delete:RemoveFile",
+          approvalPolicy: "interactive",
+        });
+        const paused2 = await hub.waitTask(d2.taskId, {
+          timeoutSeconds: 10,
+          returnOnApproval: true,
+        });
+        const aprId2 = paused2.task.pendingApprovals[0].approvalId;
+        hub.resolveApproval(aprId2, "reject", {
+          actor: "agent",
+          reason: "禁止删除文件",
+        });
+
+        const done2 = await hub.waitTask(d2.taskId, { timeoutSeconds: 10 });
+        assert.equal(done2.task.status, "completed");
+        assert.equal(done2.task.turns[1].deniedPermissions.length, 1);
+        assert.equal(
+          done2.task.turns[1].deniedPermissions[0].reason,
+          "rejected_by_agent: 禁止删除文件",
+        );
+        assert.equal(done2.task.turns[1].approvalAudit[0].approved, false);
+        assert.equal(done2.task.turns[1].approvalAudit[0].actor, "agent");
+      } finally {
+        await hub.dispose();
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
+
+    test("multiplexes multiple concurrent ACP tasks in waitTasks and prioritizes approval events", async () => {
+      const tmpDir = mkdtempSync(join(tmpdir(), "acp-hub-multi-wait-"));
+      const hub = new AcpHub({
+        inlineConfig: {
+          defaultHarness: "alpha",
+          harnesses: {
+            alpha: {
+              displayName: "Alpha Mock",
+              command: "node",
+              args: [MOCK_AGENT],
+              env: { MOCK_AGENT_NAME: "alpha" },
+            },
+            beta: {
+              displayName: "Beta Mock",
+              command: "node",
+              args: [MOCK_AGENT],
+              env: { MOCK_AGENT_NAME: "beta" },
+            },
+          },
+        },
+      });
+
+      try {
+        const d1 = await hub.dispatchTask({
+          harness: "alpha",
+          cwd: tmpDir,
+          title: "Needs Approval",
+          prompt: "perm:execute:Bash",
+          approvalPolicy: "interactive",
+        });
+        const d2 = await hub.dispatchTask({
+          harness: "beta",
+          cwd: tmpDir,
+          title: "Slow Task",
+          prompt: "lock_test:beta:250",
+          approvalPolicy: "read_only",
+        });
+
+        // First wake-up should surface the waiting_approval task immediately
+        const ev1 = await hub.waitTasks([d1.taskId, d2.taskId], {
+          timeoutSeconds: 10,
+          returnOnApproval: true,
+        });
+        assert.equal(ev1.timedOut, false);
+        assert.equal(ev1.triggeredTaskId, d1.taskId);
+        assert.equal(ev1.triggeredTask.status, "waiting_approval");
+
+        // Resolve approval, then wait until both finish
+        hub.resolveApproval(ev1.triggeredTask.pendingApprovals[0].approvalId, "allow_once", {
+          actor: "agent",
+          reason: "multi-wait allow",
+        });
+
+        const settled = new Set();
+        let remaining = [d1.taskId, d2.taskId];
+        while (remaining.length > 0) {
+          const ev = await hub.waitTasks(remaining, {
+            timeoutSeconds: 10,
+            returnOnApproval: true,
+          });
+          assert.equal(ev.timedOut, false);
+          assert.ok(ev.triggeredTaskId);
+          settled.add(ev.triggeredTaskId);
+          remaining = ev.pendingTaskIds;
+        }
+        assert.equal(settled.size, 2);
+      } finally {
+        await hub.dispose();
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    });
 });

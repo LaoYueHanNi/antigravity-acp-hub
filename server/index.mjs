@@ -160,7 +160,7 @@ server.registerTool(
         .int()
         .positive()
         .optional()
-        .describe("Timeout in seconds if initial_prompt is provided (default 300)."),
+        .describe("Timeout in seconds if initial_prompt is provided (default 1800)."),
     },
   },
   async (args) => {
@@ -224,7 +224,7 @@ server.registerTool(
         .int()
         .positive()
         .optional()
-        .describe("Timeout in seconds for this turn (default 300)."),
+        .describe("Timeout in seconds for this turn (default 1800)."),
     },
   },
   async (args) => {

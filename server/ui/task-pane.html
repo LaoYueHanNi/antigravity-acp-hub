@@ -762,6 +762,34 @@
         overflow-y: visible;
       }
 
+      /* Interleaved turn timeline (text steps, tool batches, thoughts, final card) */
+      .turn-timeline {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .timeline-step-text {
+        padding: 4px 10px;
+        border-left: 2px solid var(--border-primary);
+        border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+        background: var(--bg-secondary);
+        color: var(--text-primary);
+      }
+
+      .timeline-step-text.is-streaming {
+        border-left-color: var(--text-info);
+      }
+
+      .timeline-step-text .markdown-body {
+        font-size: 12.5px;
+        line-height: 1.55;
+      }
+
+      .timeline-step-text .markdown-body p {
+        margin: 3px 0;
+      }
+
       /* Thought box with persistent scroll position */
       .thought-box {
         background: var(--bg-secondary);

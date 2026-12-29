@@ -254,6 +254,71 @@ const app = createAcpAgent({ name: agentName })
       return { stopReason: "end_turn" };
     }
 
+    if (text === "interleaved_task") {
+      await sendChunk("第一步：读取文档。");
+      await client.notify(CLIENT_METHODS.session_update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_batch1_a",
+          title: "Read doc.md",
+          kind: "read",
+          status: "in_progress",
+          locations: [{ path: "doc.md" }],
+        },
+      });
+      await client.notify(CLIENT_METHODS.session_update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_batch1_b",
+          title: "Grep symbol",
+          kind: "search",
+          status: "in_progress",
+        },
+      });
+      await client.notify(CLIENT_METHODS.session_update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_batch1_a",
+          status: "completed",
+        },
+      });
+      await sendChunk("第二步：查看实现。");
+      await client.notify(CLIENT_METHODS.session_update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_batch2_a",
+          title: "Read app.js",
+          kind: "read",
+          status: "in_progress",
+          locations: [{ path: "app.js" }],
+        },
+      });
+      // Late update for an earlier tool call must update in place without opening a new batch
+      await client.notify(CLIENT_METHODS.session_update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_batch1_b",
+          status: "completed",
+        },
+      });
+      await client.notify(CLIENT_METHODS.session_update, {
+        sessionId: params.sessionId,
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc_batch2_a",
+          status: "completed",
+        },
+      });
+      await sendChunk("最终结论：");
+      await sendChunk("全部检查完成。");
+      return { stopReason: "end_turn" };
+    }
+
     if (text.startsWith("perm_edit_twice:")) {
       const filePath = text.slice("perm_edit_twice:".length).trim() || "demo.txt";
       const outcomes = [];

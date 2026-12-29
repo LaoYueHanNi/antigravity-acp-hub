@@ -17,6 +17,7 @@ import {
 
 const MAX_TASKS = 30;
 const MAX_TURNS_PER_TASK = 40;
+const MAX_SEGMENTS_PER_TURN = 400;
 const MAX_TEXT_CHARS = 120_000;
 const MAX_THOUGHT_CHARS = 60_000;
 const DEFAULT_APPROVAL_TIMEOUT_MS = 180_000;
@@ -37,11 +38,54 @@ function summarizeInput(rawInput) {
   }
 }
 
-function appendBounded(current, chunk, maxChars) {
+function appendBounded(current, chunk, maxChars, { ensureParagraphBreak = false } = {}) {
   if (!chunk) return current;
-  const combined = current + chunk;
+  let sep = "";
+  if (
+    ensureParagraphBreak &&
+    current.length > 0 &&
+    !current.endsWith("\n") &&
+    !chunk.startsWith("\n")
+  ) {
+    sep = "\n\n";
+  } else if (
+    ensureParagraphBreak &&
+    current.length > 0 &&
+    current.endsWith("\n") &&
+    !current.endsWith("\n\n") &&
+    !chunk.startsWith("\n")
+  ) {
+    sep = "\n";
+  }
+  const combined = current + sep + chunk;
   if (combined.length <= maxChars) return combined;
   return combined.slice(combined.length - maxChars);
+}
+
+function normalizeRestoredSegments(rawSegments, tcMap) {
+  if (!Array.isArray(rawSegments) || rawSegments.length === 0) return [];
+  const result = [];
+  for (const seg of rawSegments.slice(-MAX_SEGMENTS_PER_TURN)) {
+    if (!seg || typeof seg !== "object") continue;
+    const id = typeof seg.id === "string" && seg.id ? seg.id : `seg_${result.length + 1}`;
+    if (seg.type === "text" || seg.type === "thought") {
+      result.push({
+        id,
+        type: seg.type,
+        text: String(seg.text ?? ""),
+      });
+    } else if (seg.type === "tools" && Array.isArray(seg.toolCallIds)) {
+      const validIds = seg.toolCallIds.filter((tid) => typeof tid === "string" && tcMap.has(tid));
+      if (validIds.length > 0) {
+        result.push({
+          id,
+          type: "tools",
+          toolCallIds: validIds,
+        });
+      }
+    }
+  }
+  return result;
 }
 
 function deriveTaskTitle(prompt, explicitTitle) {
@@ -200,6 +244,7 @@ export class TaskManager {
                 tcMap.set(tc.toolCallId, tc);
               }
               const turnInterrupted = !TERMINAL_STATUSES.has(t.status);
+              const segments = normalizeRestoredSegments(t.segments, tcMap);
               return {
                 turnIndex: t.turnIndex ?? idx + 1,
                 source: t.source ?? "model",
@@ -211,10 +256,13 @@ export class TaskManager {
                 text: String(t.text ?? ""),
                 thought: String(t.thought ?? ""),
                 toolCalls: tcMap,
+                segments,
+                segmentSeq: segments.length,
                 plan: Array.isArray(t.plan) ? t.plan : null,
                 deniedPermissions: Array.isArray(t.deniedPermissions)
                   ? t.deniedPermissions
                   : [],
+                approvalAudit: Array.isArray(t.approvalAudit) ? t.approvalAudit : [],
                 elicitations: Array.isArray(t.elicitations) ? t.elicitations : [],
                 warnings: Array.isArray(t.warnings) ? t.warnings : [],
                 stopReason: turnInterrupted ? "server_restart" : t.stopReason ?? null,
@@ -498,8 +546,11 @@ export class TaskManager {
       text: "",
       thought: "",
       toolCalls: new Map(),
+      segments: [],
+      segmentSeq: 0,
       plan: null,
       deniedPermissions: [],
+      approvalAudit: [],
       elicitations: [],
       warnings: [],
       stopReason: null,
@@ -536,11 +587,33 @@ export class TaskManager {
     this.#bumpTask(task);
   }
 
+  #pushSegment(turn, segment) {
+    turn.segmentSeq = (turn.segmentSeq ?? turn.segments.length) + 1;
+    const entry = { id: `seg_${turn.segmentSeq}`, ...segment };
+    turn.segments.push(entry);
+    if (turn.segments.length > MAX_SEGMENTS_PER_TURN) {
+      turn.segments.splice(0, turn.segments.length - MAX_SEGMENTS_PER_TURN);
+    }
+    return entry;
+  }
+
   appendMessageChunk(taskId, turnIndex, text) {
     if (!text) return;
     const { task, turn } = this.#getTurn(taskId, turnIndex);
     if (!task || !turn) return;
-    turn.text = appendBounded(turn.text, text, MAX_TEXT_CHARS);
+    const lastSeg = turn.segments[turn.segments.length - 1];
+    const isNewTextBatch = !lastSeg || lastSeg.type !== "text";
+    if (isNewTextBatch) {
+      this.#pushSegment(turn, {
+        type: "text",
+        text: appendBounded("", text, MAX_TEXT_CHARS),
+      });
+    } else {
+      lastSeg.text = appendBounded(lastSeg.text, text, MAX_TEXT_CHARS);
+    }
+    turn.text = appendBounded(turn.text, text, MAX_TEXT_CHARS, {
+      ensureParagraphBreak: isNewTextBatch,
+    });
     this.#bumpTask(task);
   }
 
@@ -548,7 +621,19 @@ export class TaskManager {
     if (!text) return;
     const { task, turn } = this.#getTurn(taskId, turnIndex);
     if (!task || !turn) return;
-    turn.thought = appendBounded(turn.thought, text, MAX_THOUGHT_CHARS);
+    const lastSeg = turn.segments[turn.segments.length - 1];
+    const isNewThoughtBatch = !lastSeg || lastSeg.type !== "thought";
+    if (isNewThoughtBatch) {
+      this.#pushSegment(turn, {
+        type: "thought",
+        text: appendBounded("", text, MAX_THOUGHT_CHARS),
+      });
+    } else {
+      lastSeg.text = appendBounded(lastSeg.text, text, MAX_THOUGHT_CHARS);
+    }
+    turn.thought = appendBounded(turn.thought, text, MAX_THOUGHT_CHARS, {
+      ensureParagraphBreak: isNewThoughtBatch,
+    });
     this.#bumpTask(task);
   }
 
@@ -581,6 +666,20 @@ export class TaskManager {
       updatedAt: now,
     };
     turn.toolCalls.set(id, entry);
+
+    if (!existing) {
+      const lastSeg = turn.segments[turn.segments.length - 1];
+      if (lastSeg && lastSeg.type === "tools") {
+        if (!lastSeg.toolCallIds.includes(id)) {
+          lastSeg.toolCallIds.push(id);
+        }
+      } else {
+        this.#pushSegment(turn, {
+          type: "tools",
+          toolCallIds: [id],
+        });
+      }
+    }
 
     const action = classifyFileAction(toolMeta);
     for (const rawPath of rawLocations) {
@@ -778,29 +877,52 @@ export class TaskManager {
     });
   }
 
-  resolveApproval(approvalId, decision) {
+  resolveApproval(approvalId, decision, { actor = "ui", reason = null } = {}) {
     const entry = this.approvals.get(approvalId);
     if (!entry || entry.settled) {
       throw new Error(`Approval "${approvalId}" is no longer pending.`);
     }
 
-    const allowedDecisions = new Set([
-      "allow_once",
-      "allow_edits_turn",
-      "allow_all_turn",
-      "reject",
-    ]);
+    const normalizedActor = actor === "agent" ? "agent" : "ui";
+    const allowedDecisions =
+      normalizedActor === "agent"
+        ? new Set(["allow_once", "allow_edits_turn", "reject"])
+        : new Set(["allow_once", "allow_edits_turn", "allow_all_turn", "reject"]);
+
     if (!allowedDecisions.has(decision)) {
       throw new Error(
-        `Invalid approval decision "${decision}". Expected one of: ${Array.from(allowedDecisions).join(", ")}.`,
+        `Invalid approval decision "${decision}" for actor "${normalizedActor}". Expected one of: ${Array.from(allowedDecisions).join(", ")}.`,
       );
     }
 
+    const cleanReason =
+      typeof reason === "string" && reason.trim() ? reason.trim().slice(0, 240) : null;
+
+    const recordAudit = (finalDecision, approved) => {
+      const { turn } = this.#getTurn(entry.taskId, entry.turnIndex);
+      if (!turn) return;
+      if (!Array.isArray(turn.approvalAudit)) turn.approvalAudit = [];
+      turn.approvalAudit.push({
+        approvalId,
+        toolName: entry.toolName,
+        kind: entry.kind,
+        title: entry.title,
+        decision: finalDecision,
+        approved,
+        actor: normalizedActor,
+        reason: cleanReason,
+        resolvedAt: Date.now(),
+      });
+    };
+
     if (decision === "reject") {
       const rejectOpt = selectApprovalOption(entry.options, ["reject_once", "reject_always"]);
+      recordAudit("reject", false);
       entry.settle({
         approved: false,
         decision: "reject",
+        actor: normalizedActor,
+        reason: cleanReason,
         outcome: rejectOpt
           ? { outcome: "selected", optionId: rejectOpt.optionId }
           : { outcome: "cancelled" },
@@ -811,14 +933,19 @@ export class TaskManager {
         taskId: entry.taskId,
         decision,
         approved: false,
+        actor: normalizedActor,
+        reason: cleanReason,
       };
     }
 
     const allowOpt = selectApprovalOption(entry.options, ["allow_once", "allow_always"]);
     if (!allowOpt) {
+      recordAudit("reject", false);
       entry.settle({
         approved: false,
         decision: "reject",
+        actor: normalizedActor,
+        reason: cleanReason,
         outcome: { outcome: "cancelled" },
       });
       return {
@@ -827,6 +954,8 @@ export class TaskManager {
         taskId: entry.taskId,
         decision: "reject",
         approved: false,
+        actor: normalizedActor,
+        reason: cleanReason,
       };
     }
 
@@ -839,9 +968,12 @@ export class TaskManager {
           ? "allow_all"
           : null;
 
+    recordAudit(decision, true);
     entry.settle({
       approved: true,
       decision,
+      actor: normalizedActor,
+      reason: cleanReason,
       escalateToPolicy,
       outcome: { outcome: "selected", optionId: allowOpt.optionId },
     });
@@ -852,6 +984,8 @@ export class TaskManager {
       taskId: entry.taskId,
       decision,
       approved: true,
+      actor: normalizedActor,
+      reason: cleanReason,
       escalateToPolicy,
     };
   }
@@ -955,6 +1089,97 @@ export class TaskManager {
     });
   }
 
+  waitForTasks(taskIds, { timeoutSeconds = 120, returnOnApproval = false } = {}) {
+    const uniqueIds = Array.from(
+      new Set((Array.isArray(taskIds) ? taskIds : []).filter((id) => typeof id === "string" && id.trim())),
+    );
+    if (uniqueIds.length === 0) {
+      throw new Error("task_ids must contain at least one valid task ID.");
+    }
+    for (const id of uniqueIds) {
+      if (!this.tasks.has(id)) {
+        throw new Error(`Unknown ACP task "${id}".`);
+      }
+    }
+
+    const boundedTimeout = Math.min(Math.max(1, timeoutSeconds ?? 120), 150);
+    const isReady = (t) =>
+      TERMINAL_STATUSES.has(t.status) ||
+      (returnOnApproval && t.status === "waiting_approval");
+
+    const buildResult = (triggeredTask, timedOut) => {
+      const summaries = uniqueIds
+        .map((id) => this.tasks.get(id))
+        .filter(Boolean)
+        .map((t) => this.serializeTaskSummary(t));
+      const pendingTaskIds = summaries
+        .filter((s) => !TERMINAL_STATUSES.has(s.status))
+        .map((s) => s.taskId);
+      return {
+        timedOut,
+        triggeredTaskId: triggeredTask?.taskId ?? null,
+        triggeredTask: triggeredTask ? this.serializeTaskDetail(triggeredTask) : null,
+        tasks: summaries,
+        pendingTaskIds,
+      };
+    };
+
+    // Prefer returning an approval-waiting task first so approvals are never starved by completed siblings.
+    if (returnOnApproval) {
+      const waiting = uniqueIds
+        .map((id) => this.tasks.get(id))
+        .find((t) => t && t.status === "waiting_approval");
+      if (waiting) {
+        return Promise.resolve(buildResult(waiting, false));
+      }
+    }
+    const alreadyTerminal = uniqueIds
+      .map((id) => this.tasks.get(id))
+      .find((t) => t && TERMINAL_STATUSES.has(t.status));
+    if (alreadyTerminal) {
+      return Promise.resolve(buildResult(alreadyTerminal, false));
+    }
+
+    return new Promise((resolveWait) => {
+      let settled = false;
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+        for (const id of uniqueIds) {
+          const set = this.waiters.get(id);
+          if (set) {
+            set.delete(onUpdate);
+            if (set.size === 0) this.waiters.delete(id);
+          }
+        }
+      };
+
+      const onUpdate = (updatedTask) => {
+        if (settled) return;
+        if (isReady(updatedTask)) {
+          settled = true;
+          cleanup();
+          resolveWait(buildResult(updatedTask, false));
+        }
+      };
+
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolveWait(buildResult(null, true));
+      }, boundedTimeout * 1000);
+
+      for (const id of uniqueIds) {
+        let set = this.waiters.get(id);
+        if (!set) {
+          set = new Set();
+          this.waiters.set(id, set);
+        }
+        set.add(onUpdate);
+      }
+    });
+  }
+
   serializeTaskSummary(task) {
     const lastTurn = task.turns[task.turns.length - 1] ?? null;
     return {
@@ -996,8 +1221,14 @@ export class TaskManager {
       text: turn.text,
       thought: turn.thought,
       toolCalls: Array.from(turn.toolCalls.values()),
+      segments: (turn.segments ?? []).map((seg) =>
+        seg.type === "tools"
+          ? { id: seg.id, type: "tools", toolCallIds: [...seg.toolCallIds] }
+          : { id: seg.id, type: seg.type, text: seg.text },
+      ),
       plan: turn.plan,
       deniedPermissions: turn.deniedPermissions,
+      approvalAudit: turn.approvalAudit ?? [],
       elicitations: turn.elicitations,
       warnings: turn.warnings,
       stopReason: turn.stopReason,
